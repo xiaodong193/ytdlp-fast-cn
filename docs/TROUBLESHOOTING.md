@@ -1,0 +1,266 @@
+# Troubleshooting: Censored & Constrained Networks
+
+Detailed notes on *why* each workaround exists. The symptom is usually
+misleading — the error message points at the network, but the cause is often
+one layer down.
+
+---
+
+## 1. DNS poisoning
+
+**Symptom**
+
+```
+$ nslookup www.youtube.com
+Address: 157.240.7.20        # ← a Facebook IP
+```
+
+Every public resolver you query returns a **plausible but wrong** A record.
+The hijacked IP belongs to an unrelated provider, so TCP connects to something
+that is not YouTube.
+
+**Why DoH doesn't save you**
+
+```
+$ curl -s "https://dns.alidns.com/resolve?name=www.youtube.com&type=A"
+{"Answer":[{"data":"199.59.148.97"}]}   # ← still fake (Twitter range)
+```
+
+The poisoned answer is injected on the way *out*, regardless of whether the
+query is encrypted. Even the upstream DoH provider's response is tampered
+with before it reaches you.
+
+**Fix**
+
+Let the proxy resolve the hostname. The DNS query is then sent from the
+proxy node, in a country where the answer is legitimate:
+
+```bash
+curl --socks5-hostname 127.0.0.1:10808 https://www.youtube.com/
+```
+
+Note `--socks5-hostname`, not `--socks5`. The latter resolves locally and
+hands the proxy an IP it cannot use.
+
+---
+
+## 2. SNI-level TLS blocking
+
+**Symptom**
+
+```
+curl: (35) Recv failure: Connection reset by peer
+```
+
+The TLS handshake starts, then the connection dies. This is DPI matching the
+**Server Name Indication** extension — the hostname in cleartext inside the
+TLS ClientHello.
+
+**TLS fingerprint spoofing does not help**
+
+```python
+from curl_cffi import requests
+requests.Session(impersonate="chrome").get("https://www.youtube.com/")
+# → SSLError: Recv failure: Connection reset by peer
+```
+
+Impersonating a browser's JA3/JA4 fingerprint gets you past naive
+fingerprinting, but not past SNI matching. The hostname alone is enough to
+block.
+
+**Fix**
+
+Same as above — the traffic must leave through the proxy node.
+
+---
+
+## 3. `aria2` only speaks HTTP proxy
+
+**Symptom**
+
+```
+Exception: [AbstractOptionHandler.cc:69] errorCode=28
+  -> errorCode=1 unrecognized proxy format
+```
+
+aria2 accepts `http://`, `https://`, `ftp://`, `socks://` (in some builds) —
+but **not** `socks5://` as an `all-proxy` value, and it will not accept the
+SOCKS5 *remote-DNS* semantics you need anyway.
+
+**Fix**
+
+V2Ray's `10808` is a **combined HTTP + SOCKS** port. Use the HTTP scheme:
+
+```bash
+aria2c --all-proxy=http://127.0.0.1:10808 ...
+```
+
+This also solves the DNS problem, because the HTTP CONNECT request carries
+the hostname as a domain rather than a pre-resolved IP.
+
+---
+
+## 4. Egress IP is pinned in the URL
+
+**Symptom**
+
+```
+HTTP/1.1 403 Forbidden
+```
+
+after you resolve a URL on one path and download it on another.
+
+**Why**
+
+Googlevideo URLs embed the resolver's egress IP:
+
+```
+https://rr13---sn-xxx.googlevideo.com/videoplayback?...&ip=188.208.110.110&...
+```
+
+If you resolve through a proxy (exit IP `188.208.110.110`) but download
+directly (exit IP `111.55.145.55`), the signature does not match your
+address and YouTube rejects the request.
+
+**Fix**
+
+Resolve **and** download through the same egress. Do not "optimize" by
+resolving directly and downloading via proxy.
+
+---
+
+## 5. Silent truncation — the dangerous one
+
+**Symptom**
+
+The output file plays fine. It is just… short. 3 h 49 m of content became
+1 h 30 m. `ffprobe` reports a valid duration, and `aria2` exited `0`.
+
+**Two separate causes**
+
+**(a) `aria2` trusting stale state.** If a `.aria2` control file survives from
+an interrupted run, aria2 concludes the download is already finished and
+skips it:
+
+```bash
+$ aria2c ...   # returns rc=0 in 2 seconds
+$ ls -l out.part
+-rw-r--r-- 1 root root 18294110   # ← 18 MB, expected 88 MB
+```
+
+**Fix:** compare bytes on disk against `Content-Length`; delete the `.aria2`
+control file and re-fetch when they disagree.
+
+**(b) `ffmpeg` re-encoding instead of copying.** This one is easy to miss
+because `-c:v copy` *looks* like it disables everything:
+
+```bash
+# WRONG — the -c:a aac flag silently forces a full audio transcode
+ffmpeg -i v.mp4 -i a.m4a -c:v copy -c:a aac -b:a 192k out.mp4
+# → 1.1 GB took 90 minutes and produced 373 MB of 891 MB before being killed
+
+# RIGHT — pure stream copy
+ffmpeg -i v.mp4 -i a.m4a -map 0:v:0 -map 1:a:0 -c copy out.mp4
+# → 45 seconds, byte-for-byte complete
+```
+
+**Fix:** `-c copy` for both streams. Add `-map` explicitly so you control
+which tracks land in the output.
+
+---
+
+## 6. PRoot hangs on port probes
+
+**Symptom**
+
+`nc -z 127.0.0.1 10808` — fine. `nc -z 127.0.0.1 10809` — the entire shell
+freezes, no output, no timeout. Every subsequent command hangs too.
+
+**Why**
+
+Probing a closed port inside PRoot can wedge the syscall interception layer.
+The shell is not dead; it is blocked behind the stuck probe.
+
+**Also affected:** reading `/proc/net/tcp` inside the sandbox shows nothing,
+because PRoot does not expose the host's network namespace.
+
+**Fix**
+
+Probe with `curl` instead — it has its own timeout, and a refused connection
+returns immediately:
+
+```bash
+for p in 10808 10809 7890; do
+  curl -s -o /dev/null --max-time 6 -x "http://127.0.0.1:$p" \
+       https://www.youtube.com/ && echo "OK $p"
+done
+```
+
+Run these in parallel batches rather than serially — serial probing of 14
+candidate ports at 6 s each is a 90-second stall before you learn anything.
+
+---
+
+## 7. JS challenge fails
+
+**Symptom**
+
+```
+WARNING: [youtube] n challenge solving failed: Some formats may be missing.
+```
+
+**Fix**
+
+yt-dlp needs a JavaScript runtime and the challenge solver scripts:
+
+```bash
+apk add --no-cache nodejs
+python3 -m pip install --break-system-packages yt-dlp-ejs
+python3 -m yt_dlp --js-runtimes node ...
+```
+
+Deno also works, but upstream publishes **glibc** builds only — on Alpine/musl
+you must use Node.
+
+---
+
+## 8. Throughput comparison
+
+Same file, same proxy node, same network:
+
+| Method | Speed | 1.1 GB file |
+|---|---|---|
+| `yt-dlp` (single connection) | ~150 KB/s | ~2 h |
+| `aria2c -x16` (16 segments) | ~1.6 MB/s | ~12 min |
+
+Segment count matters more than anything else:
+
+```bash
+aria2c -x16 -s16 -k1M --all-proxy=http://127.0.0.1:10808 <url>
+```
+
+`-x16` = max connections per server, `-s16` = splits per download,
+`-k1M` = minimum split size.
+
+---
+
+## 9. Resume semantics
+
+aria2's `--continue=true` resumes **only** if the control file and the data
+file are both present and consistent. Deleting either one starts over.
+
+For playlist batches, check the final file's duration against the source
+metadata instead — a file whose duration is within a couple of seconds is
+complete, and can be skipped on the next run.
+
+---
+
+## 10. When everything is blocked
+
+If DNS poisoning, SNI blocking, and egress pinning all hit at once, the
+egress IP embedded in the URL will not match any local path you can take.
+Options, in order of preference:
+
+1. Change the proxy node — a different exit IP yields a different signature.
+2. Resolve *and* download through the proxy, never mixing paths.
+3. Use a service that returns pre-signed media URLs bound to your own egress.
