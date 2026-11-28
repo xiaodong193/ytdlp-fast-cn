@@ -34,6 +34,7 @@ apk add --no-cache aria2 ffmpeg nodejs git
 python3 -m pip install --break-system-packages yt-dlp yt-dlp-ejs requests curl_cffi
 ```
 
+- **Python ≥ 3.11** — current yt-dlp (2026.11.x) requires it; on 3.9/3.10 `pip` silently installs an old yt-dlp.
 - **`nodejs`** — yt-dlp's JS runtime; without it YouTube's `n` challenge fails and some formats go missing.
 - **`yt-dlp-ejs`** — challenge solver scripts for the same reason.
 - **A working local proxy** (V2Ray / Clash / sing-box). Auto-detected; see below.
@@ -71,6 +72,21 @@ chmod +x ytdlp-fast.py
 # Audio only
 ./ytdlp-fast.py "https://youtu.be/VIDEO_ID" --audio-only
 
+# Write title/uploader into the file, and embed the cover image
+./ytdlp-fast.py "https://youtu.be/VIDEO_ID" --embed-metadata --embed-thumbnail
+
+# Extra HTTP headers (needed for some age/region/member-restricted videos)
+./ytdlp-fast.py "https://youtu.be/VIDEO_ID" --header "Referer: https://www.youtube.com/"
+
+# Pass options straight through to yt-dlp (extraction stage)
+./ytdlp-fast.py "https://youtu.be/VIDEO_ID" --ytdlp-arg=--extractor-args --ytdlp-arg="youtube:player_client=visionos"
+
+# If a video 403s, try another YouTube client
+./ytdlp-fast.py "https://youtu.be/VIDEO_ID" --player-client visionos
+
+# Track downloaded videos in an archive (yt-dlp compatible format)
+./ytdlp-fast.py --playlist "https://youtube.com/@channel/videos" --download-archive ./seen.txt
+
 # Entire channel / playlist (see below)
 ./ytdlp-fast.py --playlist "https://youtube.com/@channel/videos" --quality 720
 ```
@@ -79,42 +95,59 @@ chmod +x ytdlp-fast.py
 
 | Flag | Description | Default |
 |---|---|---|
-| `-f, --format` | Format combination, e.g. `137+140` | derived from `--quality` |
+| `-f, --format` | yt-dlp format selector, e.g. `137+140` or `bv*[height<=1080]+ba` | derived from `--quality` |
 | `-o, --output` | Output filename (no extension) | video title |
-| `-d, --dir` | Output directory | `/var/minis/attachments` |
+| `-d, --dir` | Output directory | `/var/minis/attachments`, else `~/Downloads` |
 | `--quality` | `best` / `1080` / `720` / `480` / `360` / `240` | `best` |
 | `--playlist` | Download a whole channel or playlist | off |
 | `--playlist-start` / `--playlist-end` | Slice the playlist | all |
+| `--jobs` | Parallel downloads in playlist mode | `1` (serial) |
 | `--proxy` | Explicit proxy URL | auto-detected |
-| `--audio-only` | Audio only (`.m4a`) | off |
+| `--audio-only` | Audio only | off |
 | `--list` | List formats and exit | off |
 | `--keep-parts` | Keep intermediate stream files | off |
-| `--connections` | Concurrent segments | `16` |
+| `--connections` | Concurrent segments per file | `16` |
 | `--sleep-interval` | Seconds to wait between items (playlist mode) | `0` |
+| `--config` | Config file path | `~/.config/ytdlp-fast/config` |
+| `--player-client` | YouTube player client (`web`/`tv`/`visionos`/`android_vr`) | yt-dlp default |
+| `--download-archive` | Archive file; already-downloaded entries are skipped | none |
+| `--ytdlp-arg` | Pass an extra argument to yt-dlp (repeatable) | none |
+| `--header` | Extra HTTP header `"Name: value"` (repeatable) | none |
+| `--embed-metadata` | Write title/uploader into the file | off |
+| `--embed-thumbnail` | Embed the cover image | off |
 
 ### Quality tiers
 
-| Tier | Format IDs | Notes |
-|---|---|---|
-| 1080p | `137+140` | Progressive MP4, widest compatibility |
-| 720p | `136+140` | |
-| 480p | `135+140` | |
-| 360p | `134+140` | Lowest bandwidth |
+Tiers are expressed as **height caps plus a container/codec preference**, not as fixed format IDs:
 
-`137` is the 1080p **video** stream, `140` is the **audio** stream. They ship separately and are muxed afterwards.
+| Tier | Selector | Notes |
+|---|---|---|
+| 1080p | `bv*[height<=1080][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/…` | H.264 MP4 + AAC, widest compatibility |
+| 720p | `bv*[height<=720][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/…` | |
+| 480p | `bv*[height<=480][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/…` | |
+| 360p | `bv*[height<=360][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/…` | Lowest bandwidth |
+
+**Why not hardcoded itags.** YouTube format IDs are per-video, not universal: `137` is 1080p**30fps**, but a 60fps video's 1080p is `299`. Pinning `137+140` makes `--quality 1080` fail outright on 60fps footage with `Requested format is not available`. Letting yt-dlp resolve the itag from a height cap works for both.
+
+If you prefer explicit control, `-f` still takes a raw selector and passes it straight through.
+
+### Output container
+
+The output extension follows the **actually selected streams**, not a hardcoded name — an audio-only download that resolves to Opus/WebM is written as `.webm`, and an MP4 video paired with Opus audio falls back to `.mkv` (MP4 cannot carry Opus).
 
 ---
 
 ## How it works
 
 ```
-1. Detect proxy      → scan local ports, verify HTTP CONNECT works
-2. Fetch metadata    → yt-dlp -J (direct first, proxy as fallback)
-3. Resolve URLs      → yt-dlp -g, pinned to the SAME egress as the download
-4. Download          → aria2c -x16, with Content-Length verification
-5. Mux               → ffmpeg -c copy (stream copy, no re-encode)
-6. Verify            → ffprobe duration vs. source duration
+1. Detect proxy      → scan local proxy ports, verify HTTP CONNECT works
+2. Resolve formats   → yt-dlp -J -f <selector>, direct first, proxy as fallback
+3. Download          → aria2c -x16, with Content-Length verification
+4. Mux               → ffmpeg -c copy (stream copy, no re-encode)
+5. Verify            → ffprobe duration vs. source duration
 ```
+
+One yt-dlp call resolves both the metadata and the selected streams, so the format that gets downloaded is exactly the format that was described.
 
 Two details that are easy to get wrong:
 
@@ -126,13 +159,18 @@ Two details that are easy to get wrong:
 
 ## Proxy detection
 
-Scans common local proxy ports (`10808`, `10809`, `7890`, `1080`, `8888`, …) and verifies each with a real HTTP CONNECT request.
+Scans common local proxy ports (Clash Verge `7897`, Clash `7890`, V2Ray `10808`, …), keeps only the ones actually listening on this machine, and verifies each with a real HTTP CONNECT request.
 
 ```
 [00:00:03] proxy: http://127.0.0.1:10808
 ```
 
-**`aria2` only speaks HTTP proxy.** `--all-proxy=socks5://…` fails with `unrecognized proxy format`. V2Ray's `10808` is a combined HTTP+SOCKS port — use the `http://` scheme with it.
+**`aria2` only speaks HTTP proxy.** `--all-proxy=socks5://…` fails with `unrecognized proxy format`. This tool rewrites `socks5://`/`socks5h://` to `http://` for you (V2Ray/Clash mixed ports speak both), and a bare `7897` or `127.0.0.1:7897` is accepted too.
+
+> **Caveat:** that rewrite only works on a **mixed** port (one that serves both
+> HTTP and SOCKS). On Clash Verge the mixed port is `7897`; `7898` is
+> **SOCKS-only**, so passing `socks5://127.0.0.1:7898` will be rewritten to
+> `http://…:7898` and fail. Use the mixed port for HTTP/SOCKS alike.
 
 Override explicitly if auto-detection picks the wrong one:
 
@@ -140,7 +178,54 @@ Override explicitly if auto-detection picks the wrong one:
 ./ytdlp-fast.py "URL" --proxy http://127.0.0.1:10808
 ```
 
-> **Note on port scanning:** do not use `nc -z` to probe closed ports inside PRoot — it can hang the whole shell. This tool uses `curl` with strict timeouts in parallel batches instead.
+> **Note on port scanning:** do not use `nc -z` to probe closed ports inside PRoot — it can hang the whole shell. This tool uses `curl` with strict timeouts in parallel batches instead. On Linux it reads `/proc/net/tcp`; on macOS it falls back to `lsof`.
+
+---
+
+## When a video returns 403
+
+Some videos reject the default `web` player client with HTTP 403 while other
+clients work fine. This is a YouTube-side decision, not a network problem — the
+same URL downloads correctly through plain yt-dlp.
+
+Pick a different client:
+
+```bash
+./ytdlp-fast.py "URL" --player-client visionos
+```
+
+Verified: one video returned 403 with `web` and downloaded fine (316.9 MB,
+969 s, decode clean) with `visionos`.
+
+---
+
+## Tracking what you have downloaded
+
+`--download-archive` records the ID of every successfully downloaded video and
+skips those on the next run — useful for a channel that grows over time.
+
+```bash
+./ytdlp-fast.py --playlist "https://youtube.com/@channel/videos" \
+    --download-archive ./seen.txt
+```
+
+The file format is yt-dlp's (`youtube <video_id>` per line), so the same
+archive can be shared with `yt-dlp --download-archive`.
+
+---
+
+## Config file
+
+Defaults can live in `~/.config/ytdlp-fast/config` (override the path with `--config` or `YTDLP_FAST_CONFIG`). One option per line; `#` starts a comment:
+
+```
+# ~/.config/ytdlp-fast/config
+--quality 720
+--proxy http://127.0.0.1:7897
+--header "Referer: https://www.youtube.com/"
+```
+
+**Command line wins over the config file.** Values containing spaces need quotes.
 
 ---
 
@@ -155,6 +240,14 @@ Interrupt at any time and rerun the **same command with the same `-o` name**. Pa
 
 ---
 
+## Concurrent runs
+
+Every output target gets an exclusive lock (`.lock` file next to it). Two processes racing on the same `-o` no longer corrupt each other — the second one skips the target instead of deleting the first one's `.part` file mid-remux.
+
+In playlist mode, `--jobs N` runs N downloads in parallel; the same lock keeps identical targets safe.
+
+---
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
@@ -164,7 +257,9 @@ Interrupt at any time and rerun the **same command with the same `-o` name**. Pa
 | `download failed` with empty error | DNS resolution failed | Proxy required |
 | `size mismatch` | Stale aria2 state | Handled automatically — state is reset and the file re-fetched |
 | `duration mismatch` | Incomplete source | Delete the `.part` and `.aria2` files, rerun |
-| `n challenge solving failed` | Missing JS runtime | `apk add nodejs` and install `yt-dlp-ejs` |
+| `n challenge solving failed` | Missing JS runtime | Install nodejs and `yt-dlp-ejs` |
+| `Requested format is not available` | A format ID that this video does not have | Use `--quality` (height-capped) instead of a hardcoded `-f` |
+| `Permission denied: '/var/minis'` | Linux-only default output path | Pass `-d`, or set `YTDLP_FAST_DIR` |
 
 ---
 
@@ -172,7 +267,8 @@ Interrupt at any time and rerun the **same command with the same `-o` name**. Pa
 
 - Android 17 (vivo V2509A, arm64)
 - Alpine Linux 3.21 (musl, aarch64) under PRoot
-- Python 3.12, yt-dlp 2026.11.23, aria2 1.37.0, ffmpeg 6.1.2
+- macOS 27.0.1 (arm64), Clash Verge (mihomo mixed port 7897)
+- Python 3.12, yt-dlp 2026.11.23, aria2 1.37.0, ffmpeg 9.1
 - V2Ray (HTTP+SOCKS mixed port 10808)
 - Chinese mobile network (China Mobile, Sichuan)
 

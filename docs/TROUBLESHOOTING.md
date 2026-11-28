@@ -199,6 +199,27 @@ done
 Run these in parallel batches rather than serially — serial probing of 14
 candidate ports at 6 s each is a 90-second stall before you learn anything.
 
+### Which ports to probe
+
+The candidate list is, in priority order:
+
+| Port | Client |
+|---|---|
+| `7897` | Clash Verge / mihomo (mixed) |
+| `7893` | mihomo (alt mixed) |
+| `7899` | Clash Verge (HTTP) |
+| `7890`, `7891`, `7892` | Clash classic |
+| `10808`, `10809` | V2Ray / Xray (mixed) |
+| `1080`, `1081`, `1087` | various |
+| `8888`, `8080`, `8118`, `20171`, `20172`, `2080`, `3128` | misc HTTP proxies |
+
+> **macOS note:** the proxy core usually runs as **root** (Clash Verge's
+> `verge-mihomo`). A non-root `lsof` cannot see those sockets, so it will
+> report your working proxy port as *not listening*. The script therefore
+> reads listening ports from `/proc/net/tcp` (Linux) or `netstat -an`
+> (macOS), and treats the result as a **preference, never a filter** — if the
+> preferred subset yields nothing, it rescans the full list.
+
 ---
 
 ## 7. JS challenge fails
@@ -255,7 +276,140 @@ complete, and can be skipped on the next run.
 
 ---
 
-## 10. When everything is blocked
+## 10. `Requested format is not available`
+
+**Symptom**
+
+```
+ERROR: [youtube] VIDEO_ID: Requested format is not available. Use --list-formats for a list of available formats.
+```
+
+**Why**
+
+YouTube format IDs are **per-video**, not universal. `137` is 1080p**30fps**,
+but a 60fps video's 1080p is `299`, and a video that was never transcoded to
+1080p may not have `137` at all. Pinning an ID therefore fails on exactly
+the videos people care about.
+
+**Fix**
+
+Use the height-capped tiers instead of a hardcoded `-f`:
+
+```bash
+./ytdlp-fast.py "URL" --quality 1080
+```
+
+The tier is expanded into a selector such as
+
+```
+bv*[height<=1080][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]
+```
+
+which yt-dlp resolves against the actual format list. Note the `[ext=mp4]`
+and `[vcodec^=avc1]` constraints — without them yt-dlp may pick AV1/VP9
+(`399+258`), which many players and editors handle poorly.
+
+Keep `-f` for when you want a specific format and know the video has it.
+
+---
+
+## 11. The media URL returns 403
+
+**Symptom**
+
+Metadata resolves fine (title, duration, formats all show up), but the download
+dies with:
+
+```
+errorCode=22 The response status is not successful. status=403
+```
+
+**Why**
+
+YouTube rejected the media URL for the **player client** that resolved it.
+The default `web` client is the most heavily rate-limited; some videos are
+simply not served to it. This is a YouTube-side decision — the same URL
+downloads correctly through plain yt-dlp, which may pick a different client.
+
+It is **not** a DNS, proxy, or egress problem: the URL embeds the resolving
+egress IP (`ip=...`), and that IP matches the proxy's exit.
+
+**Fix**
+
+Pick a different client:
+
+```bash
+./ytdlp-fast.py "URL" --player-client visionos
+```
+
+Verified on one video: `web` → 403 every time; `visionos` → downloaded
+316.9 MB, 969 s, decode clean.
+
+Clients worth trying: `visionos`, `tv`, `web_safari`, `mweb`.
+(`android_vr` needs a PO token and will refuse outright.)
+
+For anything beyond client selection, `--ytdlp-arg` passes options straight
+through to yt-dlp during the metadata stage:
+
+```bash
+./ytdlp-fast.py "URL" --ytdlp-arg=--extractor-args \
+    --ytdlp-arg="youtube:player_client=visionos"
+```
+
+> Note: `--ytdlp-arg` takes the **flag name as one argument and its value as
+> another**. Passing only the value makes yt-dlp treat it as a URL
+> (`Unsupported url scheme: youtube`).
+
+---
+
+**Symptom**
+
+Metadata resolves fine (title, duration, formats all show up), but the download
+dies with:
+
+```
+errorCode=22 The response status is not successful. status=403
+```
+
+**Why**
+
+YouTube rejected the media URL for the **player client** that resolved it.
+The default `web` client is the most heavily rate-limited; some videos are
+simply not served to it. This is a YouTube-side decision — the same URL
+downloads correctly through plain yt-dlp, which may pick a different client.
+
+It is **not** a DNS, proxy, or egress problem: the URL embeds the resolving
+egress IP (`ip=...`), and that IP matches the proxy's exit.
+
+**Fix**
+
+Pick a different client:
+
+```bash
+./ytdlp-fast.py "URL" --player-client visionos
+```
+
+Verified on one video: `web` → 403 every time; `visionos` → downloaded
+316.9 MB, 969 s, decode clean.
+
+Clients worth trying: `visionos`, `tv`, `web_safari`, `mweb`.
+(`android_vr` needs a PO token and will refuse outright.)
+
+For anything beyond client selection, `--ytdlp-arg` passes options straight
+through to yt-dlp during the metadata stage:
+
+```bash
+./ytdlp-fast.py "URL" --ytdlp-arg=--extractor-args \
+    --ytdlp-arg="youtube:player_client=visionos"
+```
+
+> Note: `--ytdlp-arg` takes the **flag name as one argument and its value as
+> another**. Passing only the value makes yt-dlp treat it as a URL
+> (`Unsupported url scheme: youtube`).
+
+---
+
+## 12. When everything is blocked
 
 If DNS poisoning, SNI blocking, and egress pinning all hit at once, the
 egress IP embedded in the URL will not match any local path you can take.

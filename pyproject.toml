@@ -1,9 +1,11 @@
 [project]
 name = "ytdlp-fast-cn"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fast, resilient video downloader for censored networks"
 readme = "README.md"
-requires-python = ">=3.9"
+# yt-dlp 2026.11.23 要求 Python >= 3.11；
+# 3.9/3.10 装不上当前 yt-dlp，所以下限必须是 3.11。
+requires-python = ">=3.11"
 license = { file = "LICENSE" }
 keywords = ["yt-dlp", "aria2", "downloader", "youtube", "censorship", "proxy"]
 classifiers = [
@@ -11,13 +13,14 @@ classifiers = [
     "Intended Audience :: End Users/Desktop",
     "License :: OSI Approved :: MIT License",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS :: MacOS X",
     "Programming Language :: Python :: 3",
     "Topic :: Multimedia :: Video",
 ]
 
 [tool.ruff]
 line-length = 100
-target-version = "py39"
+target-version = "py311"
 
 [tool.ruff.lint]
 # 固定规则集 —— 不依赖 ruff 的默认配置，

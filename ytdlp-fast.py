@@ -9,43 +9,84 @@ ytdlp-fast — 长视频下载器（YouTube / 1000+ 站点）
 
 用法:
   ./ytdlp-fast <URL>                     # 自动选最优画质
-  ./ytdlp-fast <URL> -f 137+140          # 指定格式
+  ./ytdlp-fast <URL> -f 137+140          # 指定格式（透传 yt-dlp 选择器）
   ./ytdlp-fast <URL> -o "我的视频"        # 指定输出名
-  ./ytdlp-fast <URL> --proxy socks5://127.0.0.1:10808
-  ./ytdlp-fast <URL> --audio-only         # 只要音频（转 mp3）
-  ./ytdlp-fast <URL> --list               # 只看有哪些格式
+  ./ytdlp-fast <URL> --proxy http://127.0.0.1:7897
+  ./ytdlp-fast <URL> --audio-only        # 只要音频
+  ./ytdlp-fast <URL> --list              # 只看有哪些格式
 """
 
 import argparse
 import concurrent.futures
+import fcntl
 import json
 import os
 import re
-import shutil
+import shlex
 import subprocess
 import sys
+import tempfile
 import time
 
 # ---------- 常量 ----------
 
+# 本地代理常见端口。
+# 顺序即优先级：先试最常见的（Clash Verge / Clash / V2Ray）。
 DEFAULT_PROXY_PORTS = [
-    "10808", "10809", "7890", "7891", "7892", "1080", "1081",
-    "8888", "8080", "20171", "20172", "1087", "8118", "2080",
+    # Clash Verge / mihomo 默认 mixed-port
+    "7897", "7893", "7899",
+    # Clash 经典默认端口
+    "7890", "7891", "7892",
+    # V2Ray / Xray 常见混合端口
+    "10808", "10809", "1087", "1080", "1081",
+    # 其他常见 HTTP 代理端口
+    "8888", "8080", "8118", "20171", "20172", "2080", "3128",
 ]
 DEFAULT_PROXY_HOST = "127.0.0.1"
 
-# 各画质对应的 format id（渐进式 mp4 单文件，兼容性最好）
+# 各画质档位对应的 **yt-dlp 格式选择器**，而不是写死的 itag。
+#
+# 为什么不用 itag：itag 是 YouTube 的内部编号，跟视频本身绑定。
+# 137 = 1080p30，但 60fps 视频的 1080p 是 299 —— 写死 137 会直接报
+# "Requested format is not available"。
+#
+# 选择器按「画质上限 + 容器 + 编码」表达意图，由 yt-dlp 现场挑 itag：
+#   bv*[height<=N][ext=mp4][vcodec^=avc1]  首选 H.264 mp4（兼容性最好）
+#   +ba[ext=m4a]                        再配 AAC 音频
+#   /bv*[height<=N]+ba                   回退：任意视频 + 任意音频
+#   /b[height<=N]                       再回退：单文件（已含音频）
 QUALITY_MAP = {
-    "best": "137+140",      # 1080p
-    "1080": "137+140",
-    "720": "136+140",       # 720p
-    "480": "135+140",
-    "360": "134+140",
-    "240": "133+140",
+    "best": "bv*[height<=1080][ext=mp4][vcodec^=avc1]+ba[ext=m4a]"
+            "/bv*[height<=1080]+ba/b[height<=1080]",
+    "1080": "bv*[height<=1080][ext=mp4][vcodec^=avc1]+ba[ext=m4a]"
+            "/bv*[height<=1080]+ba/b[height<=1080]",
+    "720": "bv*[height<=720][ext=mp4][vcodec^=avc1]+ba[ext=m4a]"
+           "/bv*[height<=720]+ba/b[height<=720]",
+    "480": "bv*[height<=480][ext=mp4][vcodec^=avc1]+ba[ext=m4a]"
+           "/bv*[height<=480]+ba/b[height<=480]",
+    "360": "bv*[height<=360][ext=mp4][vcodec^=avc1]+ba[ext=m4a]"
+           "/bv*[height<=360]+ba/b[height<=360]",
+    "240": "bv*[height<=240][ext=mp4][vcodec^=avc1]+ba[ext=m4a]"
+           "/bv*[height<=240]+ba/b[height<=240]",
 }
 
-WORKSPACE = "/var/minis/workspace"
-ATTACHMENTS = "/var/minis/attachments"
+# 音频：优先 AAC(m4a) —— 与 .m4a 扩展名一致；回退 Opus。
+AUDIO_SELECTOR = "ba[ext=m4a]/ba[ext=webm]/ba"
+
+# 默认输出目录。优先用环境变量，其次 Linux/PRoot 的约定路径，
+# 否则落在用户主目录的 Downloads 下 —— 不要写死 /var/minis，
+# 那个路径在 macOS 上没有权限。
+DEFAULT_DIR_ENV = "YTDLP_FAST_DIR"
+
+
+def default_output_dir():
+    env = os.environ.get(DEFAULT_DIR_ENV)
+    if env:
+        return env
+    if os.path.isdir("/var/minis"):
+        return "/var/minis/attachments"
+    return os.path.join(os.path.expanduser("~"), "Downloads")
+
 
 # 网络调用、文件操作、子进程可能抛出的异常。
 # 刻意不使用裸 Exception —— 单一视频失败不应中断整个批量任务。
@@ -85,12 +126,48 @@ def run(cmd, timeout=None, capture=False, check=True):
         raise RuntimeError(f"命令超时: {' '.join(cmd[:3])}") from e
 
 
+def normalize_proxy(proxy):
+    """
+    把代理 URL 归一化成 aria2 能用的形式。
+
+    aria2 只认 HTTP 代理：--all-proxy=socks5://... 会直接报
+    "unrecognized proxy format"（实测）。但用户手里常常只有 SOCKS 端口，
+    所以这里把 socks5/socks5h 换算成同端口的 http://（Clash/V2Ray 的
+    混合端口同时提供 HTTP 与 SOCKS 协议，换 scheme 通常可用）。
+    """
+    if not proxy:
+        return proxy
+    for scheme in ("socks5://", "socks5h://", "socks4://"):
+        if proxy.startswith(scheme):
+            return "http://" + proxy[len(scheme):]
+    if "://" not in proxy:
+        # 用户只写了端口或 host:port
+        if ":" in proxy:
+            return "http://" + proxy
+        if proxy.isdigit():
+            return f"http://{DEFAULT_PROXY_HOST}:{proxy}"
+    return proxy
+
+
 def listening_ports():
     """
-    从 /proc/net/tcp{,6} 读取本机监听端口。
-    不用 connect 探测 —— 在 PRoot 里 connect 到关闭端口会挂死整个 shell。
+    读取本机正在监听的端口，用于缩小代理探测范围。
+
+    Linux 读 /proc/net/tcp；macOS 没有 /proc，用 netstat / lsof 兜底。
+
+    两个坑：
+    1. 不要只用 lsof —— 代理核心通常以 root 运行（如 Clash Verge 的
+       verge-mihomo），普通用户的 lsof 看不到那些 socket，
+       会把真正在用的代理端口误判为「未监听」。
+    2. netstat 在某些沙箱环境下从 Python 启动时可能输出被截断的段落，
+       解析不到 LISTEN。
+
+    所以这里把两个来源的结果**并集**起来，任一可用即可。
+    拿不到时返回空集，调用方会退化为全端口扫描。
     """
     found = set()
+
+    # Linux
     for path in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
             with open(path) as f:
@@ -105,6 +182,44 @@ def listening_ports():
                         continue
         except OSError:
             continue
+    if found:
+        return found
+
+    # BSD / macOS：netstat -an
+    # 本地地址列形如  *.7897  /  127.0.0.1.9097
+    try:
+        out = subprocess.run(
+            ["netstat", "-an"],
+            capture_output=True, text=True, timeout=10, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    for line in out.splitlines():
+        if "LISTEN" not in line:
+            continue
+        m = re.search(r"[.:](\d+)\s+\S+\s+LISTEN", line)
+        if m:
+            try:
+                found.add(int(m.group(1)))
+            except ValueError:
+                continue
+
+    # lsof 兜底（能看到 root 进程的 socket 之外，还能覆盖 netstat 截断的情况）
+    try:
+        out = subprocess.run(
+            ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"],
+            capture_output=True, text=True, timeout=10, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    for line in out.splitlines():
+        m = re.search(r":(\d+)\s+\(LISTEN\)", line)
+        if m:
+            try:
+                found.add(int(m.group(1)))
+            except ValueError:
+                continue
+
     return found
 
 
@@ -113,7 +228,7 @@ def detect_proxy(host=DEFAULT_PROXY_HOST, ports=None, timeout=6):
     自动探测本地代理端口，确认它支持 HTTP CONNECT。
     aria2 只认 HTTP 代理，所以必须是 http:// scheme。
 
-    注意：不能用 socket connect 逐个探测 —— 在 PRoot 里连关闭的端口
+    注意：不能用 socket connect 逐个探测 —— 在 PRoot 里连关闭端口
     会挂死整个 shell。这里改用 curl 并行试探，严格超时。
     """
     ports = ports or DEFAULT_PROXY_PORTS
@@ -131,33 +246,113 @@ def detect_proxy(host=DEFAULT_PROXY_HOST, ports=None, timeout=6):
         except NET_ERRORS:
             return (p, False)
 
-    # 分批并行，避免同时开太多连接
-    for i in range(0, len(ports), 7):
-        batch = ports[i:i + 7]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as ex:
-            for p, ok in ex.map(probe, batch):
-                if ok:
-                    return f"http://{host}:{p}"
-    return None
+    def scan(cands):
+        # 分批并行，避免同时开太多连接
+        for i in range(0, len(cands), 7):
+            batch = cands[i:i + 7]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as ex:
+                for p, ok in ex.map(probe, batch):
+                    if ok:
+                        return f"http://{host}:{p}"
+        return None
+
+    # 优先探测本机确实在监听的端口 —— 省掉大量注定失败的 curl。
+    # 但这**只是优化**：端口列表探测不到就全量再扫一遍，
+    # 否则「没在监听」的误判会变成「没有可用代理」。
+    listening = listening_ports()
+    if listening:
+        preferred = [p for p in ports if int(p) in listening]
+        if preferred:
+            found = scan(preferred)
+            if found:
+                return found
+    return scan(ports)
 
 
-def ytdlp_base(proxy=None):
-    cmd = ["python3", "-m", "yt_dlp", "--js-runtimes", "node", "--no-warnings"]
+def ytdlp_base(proxy=None, extra=None):
+    cmd = [sys.executable, "-m", "yt_dlp", "--js-runtimes", "node", "--no-warnings"]
     if proxy:
-        cmd += ["--proxy", proxy]
+        cmd += ["--proxy", normalize_proxy(proxy)]
+    if extra:
+        cmd += list(extra)
     return cmd
 
 
-def get_info(url, proxy=None):
-    """取视频元信息 + 可用格式列表。"""
-    cmd = ytdlp_base(proxy) + ["-J", "--no-playlist", url]
+def get_info(url, proxy=None, fmt=None, extra=None):
+    """
+    取视频元信息 + 可用格式列表。
+
+    fmt 非空时同时用该选择器解析，并把 yt-dlp 实际选中的格式
+    （requested_formats / requested_downloads）原样带回 —— 这样
+    输出扩展名、容器、编码都跟着真实选中的流走，不会出现
+    「文件名叫 .m4a 内容却是 WebM」这种错配。
+    """
+    cmd = ytdlp_base(proxy, extra)
+    if fmt:
+        cmd += ["-f", fmt]
+    cmd += ["-J", "--no-playlist", url]
     out = run(cmd, timeout=300, capture=True)
     return json.loads(out)
 
 
-def get_direct_urls(url, fmt, proxy=None):
+def selected_formats(info):
+    """
+    从 -J 输出里取出 yt-dlp 实际选中的格式列表。
+    返回 [{"url","ext","vcodec","acodec","format_id","height","fps"}]
+    """
+    out = []
+    rfs = info.get("requested_formats")
+    if rfs:
+        for f in rfs:
+            out.append({
+                "url": f.get("url"),
+                "ext": f.get("ext") or "mp4",
+                "vcodec": f.get("vcodec"),
+                "acodec": f.get("acodec"),
+                "format_id": f.get("format_id"),
+                "height": f.get("height"),
+                "fps": f.get("fps"),
+            })
+        return out
+
+    # 单文件格式：requested_downloads 里有完整信息，顶层也有 url
+    rd = info.get("requested_downloads")
+    if rd:
+        for f in rd:
+            url = f.get("url")
+            if not url:
+                # requested_downloads 不含 url 时，从 formats 里回查
+                for cand in info.get("formats", []):
+                    if cand.get("format_id") == f.get("format_id"):
+                        url = cand.get("url")
+                        break
+            out.append({
+                "url": url,
+                "ext": f.get("ext") or "mp4",
+                "vcodec": f.get("vcodec"),
+                "acodec": f.get("acodec"),
+                "format_id": f.get("format_id"),
+                "height": f.get("height"),
+                "fps": f.get("fps"),
+            })
+        return out
+
+    if info.get("url"):
+        out.append({
+            "url": info["url"],
+            "ext": info.get("ext") or "mp4",
+            "vcodec": info.get("vcodec"),
+            "acodec": info.get("acodec"),
+            "format_id": info.get("format_id"),
+            "height": info.get("height"),
+            "fps": info.get("fps"),
+        })
+    return out
+
+
+def get_direct_urls(url, fmt, proxy=None, extra=None):
     """拿指定格式的真实直链。返回 [(url, format_id, ext, filesize)]"""
-    cmd = ytdlp_base(proxy) + ["-f", fmt, "-g", "--no-playlist", url]
+    cmd = ytdlp_base(proxy, extra) + ["-f", fmt, "-g", "--no-playlist", url]
     out = run(cmd, timeout=300, capture=True)
     urls = [line.strip() for line in out.strip().splitlines()
             if line.strip().startswith("http")]
@@ -169,7 +364,7 @@ def remote_size(url, proxy=None):
     try:
         cmd = ["curl", "-sIL", "--max-time", "15"]
         if proxy:
-            cmd += ["-x", proxy]
+            cmd += ["-x", normalize_proxy(proxy)]
         cmd.append(url)
         out = run(cmd, timeout=25, capture=True)
         sizes = re.findall(r"[Cc]ontent-[Ll]ength:\s*(\d+)", out)
@@ -178,7 +373,8 @@ def remote_size(url, proxy=None):
         return None
 
 
-def aria2_download(url, out_path, proxy=None, connections=16, expect_size=None):
+def aria2_download(url, out_path, proxy=None, connections=16, expect_size=None,
+                   headers=None):
     """
     用 aria2 多连接下载。
 
@@ -199,13 +395,21 @@ def aria2_download(url, out_path, proxy=None, connections=16, expect_size=None):
         "-o", os.path.basename(out_path),
     ]
     if proxy:
-        args.append(f"--all-proxy={proxy}")
+        args.append(f"--all-proxy={normalize_proxy(proxy)}")
+    # 自定义请求头（Referer / User-Agent / Cookie）——
+    # 会员、年龄限制、地区限制的视频常常缺了就 403。
+    for name, value in (headers or {}).items():
+        args.append(f"--header={name}: {value}")
     args.append(url)
 
+    def _exec(a):
+        return subprocess.run(a, capture_output=True, text=True,
+                              timeout=7200, check=False)
+
     try:
-        r = subprocess.run(args, capture_output=True, text=True,
-                           timeout=7200, check=False)
-        err = (r.stderr or "")[-400:]
+        r = _exec(args)
+        # aria2 把错误写在 stdout，stderr 常常是空的 —— 两个都收。
+        err = ((r.stdout or "") + (r.stderr or ""))[-400:].strip()
         if r.returncode != 0:
             return False, err
     except subprocess.TimeoutExpired:
@@ -220,10 +424,8 @@ def aria2_download(url, out_path, proxy=None, connections=16, expect_size=None):
             for f in (out_path, out_path + ".aria2"):
                 if os.path.exists(f):
                     os.remove(f)
-            args2 = args[:-1] + [url]
             try:
-                subprocess.run(args2, capture_output=True, text=True,
-                             timeout=7200, check=False)
+                _exec(args)
                 actual = os.path.getsize(out_path) if os.path.exists(out_path) else 0
                 if actual != expect_size:
                     return False, f"大小仍不符: {actual} != {expect_size}"
@@ -233,20 +435,97 @@ def aria2_download(url, out_path, proxy=None, connections=16, expect_size=None):
     return True, None
 
 
-def remux(video, audio, out):
+def download_file(url, dest, proxy=None, timeout=30):
+    """
+    下载二进制文件（如封面图）。
+
+    不能用 run() —— 它是 text=True，遇到非 UTF-8 字节会抛
+    UnicodeDecodeError。所以这里单独走二进制通道。
+    """
+    cmd = ["curl", "-sL", "--max-time", str(timeout), "-o", dest]
+    if proxy:
+        cmd += ["-x", normalize_proxy(proxy)]
+    cmd.append(url)
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout + 10,
+                           check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if r.returncode != 0 or not os.path.exists(dest):
+        return False
+    return os.path.getsize(dest) > 0
+
+
+def pick_container(video_fmt, audio_fmt):
+    """
+    按实际选中的流决定输出容器。
+
+    mp4 容器装不下 Opus 音频；这种组合必须落到 mkv，
+    否则 ffmpeg 封装时会直接报错。
+    """
+    vext = (video_fmt or {}).get("ext")
+    aext = (audio_fmt or {}).get("ext")
+    acodec = (audio_fmt or {}).get("acodec") or ""
+
+    if video_fmt is None:
+        # 纯音频
+        if aext == "m4a" or acodec.startswith("mp4a"):
+            return "m4a"
+        return aext or "m4a"
+
+    if vext == "mp4":
+        if aext in (None, "m4a", "mp4") or acodec.startswith("mp4a"):
+            return "mp4"
+        return "mkv"           # mp4 视频 + opus/webm 音频 → mkv
+    if vext == "webm":
+        if aext in (None, "webm"):
+            return "webm"
+        return "mkv"
+    return vext or "mp4"
+
+
+def remux(video, audio, out, metadata=None, thumbnail=None):
     """
     纯流复制封装 —— 关键：不重编码！
     -c:a aac 之类会触发转码，1.1GB 文件要跑 90 分钟；
     -c copy 只需几十秒。绝不要加 -movflags +faststart 的双遍重写之外的编码参数。
+
+    metadata / thumbnail 为可选附加内容：
+      metadata  → 写入 title / artist 等标签
+      thumbnail → 作为封面图嵌入（attached_pic）
     """
-    cmd = [
-        "ffmpeg", "-y", "-nostdin",
-        "-i", video, "-i", audio,
-        "-map", "0:v:0", "-map", "1:a:0",
-        "-c", "copy",
-        "-movflags", "+faststart",
-        out,
-    ]
+    cmd = ["ffmpeg", "-y", "-nostdin"]
+    cmd += ["-i", video, "-i", audio]
+    # 所有 -i 必须排在所有输出选项之前，否则 ffmpeg 报
+    # "Option map ... cannot be applied to input url"。
+    if thumbnail:
+        cmd += ["-i", thumbnail]
+    cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+    cmd += ["-c", "copy"]
+
+    if thumbnail:
+        cmd += ["-map", "2:v", "-c:v:1", "mjpeg",
+                "-disposition:v:1", "attached_pic"]
+    for key, value in (metadata or {}).items():
+        cmd += ["-metadata", f"{key}={value}"]
+
+    cmd += ["-movflags", "+faststart", out]
+    run(cmd, timeout=3600)
+    return out
+
+
+def remux_single(src, out, metadata=None, thumbnail=None):
+    """单文件（已含音视频）直接流复制到目标容器。"""
+    cmd = ["ffmpeg", "-y", "-nostdin", "-i", src]
+    if thumbnail:
+        cmd += ["-i", thumbnail]
+    cmd += ["-c", "copy"]
+    if thumbnail:
+        cmd += ["-map", "0:v", "-map", "1:v", "-c:v:1", "mjpeg",
+                "-disposition:v:1", "attached_pic"]
+    for key, value in (metadata or {}).items():
+        cmd += ["-metadata", f"{key}={value}"]
+    cmd += ["-movflags", "+faststart", out]
     run(cmd, timeout=3600)
     return out
 
@@ -256,11 +535,66 @@ def safe_name(s):
     return s[:80] or "video"
 
 
+def probe_duration(path):
+    """读文件时长（秒）。失败返回 None。"""
+    try:
+        out = run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                   "-of", "default=noprint_wrappers=1:nokey=1", path],
+                  timeout=60, capture=True).strip()
+        return float(out)
+    except (NET_ERRORS, ValueError):
+        return None
+
+
+class TargetLock:
+    """
+    针对输出目标的排他锁。
+
+    没有锁的话，两个进程写同一个 -o 时会互相踩：
+    一个删掉 .part 文件，另一个正要去 remux → ffmpeg 报 rc=254。
+    用 fcntl.flock 对同目录的 .lock 文件加排他锁即可解决。
+    """
+
+    def __init__(self, path):
+        self.path = path + ".lock"
+        self.fd = None
+
+    def acquire(self):
+        self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError):
+            os.close(self.fd)
+            self.fd = None
+            return False
+        return True
+
+    def release(self):
+        if self.fd is not None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(self.fd)
+            self.fd = None
+        # 故意**不删**锁文件。
+        # 删掉的话，仍持有旧 fd 的进程锁的是已被 unlink 的 inode，
+        # 新进程会锁一个新 inode —— 两者互不可见，互斥就失效了。
+        # 留着锁文件无害：flock 在进程退出时自动释放。
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
 # ---------- 批量模式 ----------
 
-def list_playlist(url, proxy=None):
+def list_playlist(url, proxy=None, extra=None):
     """列出播放列表/频道的所有视频，返回 [(id, title, duration)]。"""
-    cmd = ytdlp_base(proxy) + [
+    cmd = ytdlp_base(proxy, extra) + [
         "--flat-playlist", "--print", "%(id)s\t%(duration)s\t%(title)s",
         "--no-warnings", url,
     ]
@@ -277,151 +611,353 @@ def list_playlist(url, proxy=None):
     return items
 
 
+def load_archive(path):
+    """
+    读取 yt-dlp 格式的下载归档，返回已下载条目的 ID 集合。
+
+    格式与 yt-dlp 的 --download-archive 一致，每行两个字段：
+        youtube Vh4O04Bpovw
+    这样同一个归档文件可以和 yt-dlp 共用。
+    """
+    ids = set()
+    if not path or not os.path.isfile(path):
+        return ids
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) >= 2:
+                    ids.add(parts[1])
+                elif parts:
+                    ids.add(parts[0])
+    except OSError:
+        pass
+    return ids
+
+
+def append_archive(path, extractor, video_id):
+    """把一条下载成功的记录追加进归档（原子追加，避免并发写坏行）。"""
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{extractor} {video_id}\n")
+    except OSError:
+        pass
+
+
 def playlist_mode(args):
     """
     批量下载。逐条处理，中断后重跑会跳过已完成的文件。
+
+    并发是可选的（--jobs N）。并发下同一条目由 TargetLock 保证互斥，
+    不同条目各写各的文件。
     """
     log("批量模式启动")
     proxy = args.proxy or cached_proxy()
     if not proxy:
         log("尝试直连列播放列表…")
         try:
-            items = list_playlist(args.url, None)
+            items = list_playlist(args.url, None, args.ytdlp_arg)
         except NET_ERRORS:
             log("直连失败，且未找到可用代理")
             return 2
     else:
-        items = list_playlist(args.url, proxy)
+        items = list_playlist(args.url, proxy, args.ytdlp_arg)
 
     total = len(items)
     if total == 0:
         log("播放列表为空")
         return 1
 
+    # --list 只列出条目，不下载 —— 批量模式下同样有效，
+    # 否则「看看频道里有什么」会变成「把整个频道下下来」。
+    if args.list:
+        for i, (vid, title, dur) in enumerate(items, start=1):
+            mins = dur // 60
+            secs = dur % 60
+            log(f"  {i:>4}. {title} ({mins}分{secs}秒)  [{vid}]")
+        log(f"共 {total} 个视频")
+        return 0
+
     # 应用序号范围
     start = max(1, args.playlist_start)
     end = args.playlist_end or total
     items = items[start - 1:end]
 
+    # 下载归档：已在归档里的条目直接跳过，不重复下载。
+    archived = load_archive(args.download_archive)
+    if archived:
+        before = len(items)
+        items = [it for it in items if it[0] not in archived]
+        skipped = before - len(items)
+        if skipped:
+            log(f"归档中已有 {skipped} 条，跳过")
+
     tot_dur = sum(d for _, _, d in items)
     log(f"共 {total} 个视频，本次处理第 {start}-{min(end, total)} 个 "
-        f"({len(items)} 个，总时长 {tot_dur//3600} 小时 {tot_dur%3600//60} 分)")
+        f"({len(items)} 个，总时长 {tot_dur//3600} 小时 {tot_dur%60} 分)")
 
-    ok_count = skip_count = fail_count = 0
-    for i, (vid, title, dur) in enumerate(items, start=1):
+    results = {}
+
+    def work(item):
+        i, (vid, title, dur) = item
         log(f"──── [{i}/{len(items)}] {title} ({dur//60}分{dur%60}秒) ────")
         try:
             rc = download_one(
                 f"https://www.youtube.com/watch?v={vid}",
                 args, proxy, title_override=title,
             )
-            if rc == 0:
-                ok_count += 1
-            elif rc == 99:
-                skip_count += 1
-            else:
-                fail_count += 1
+            if rc == 0 and args.download_archive:
+                append_archive(args.download_archive, "youtube", vid)
+            return (i, rc)
         except NET_ERRORS as e:
             log(f"  失败: {e}")
-            fail_count += 1
+            return (i, 1)
 
-        if args.sleep_interval and i < len(items):
-            time.sleep(args.sleep_interval)
+    jobs = max(1, args.jobs)
+    if jobs == 1:
+        for i, item in enumerate(items, start=start):
+            _, rc = work((i, item))
+            results[i] = rc
+            if args.sleep_interval and i < len(items):
+                time.sleep(args.sleep_interval)
+    else:
+        log(f"并发下载：{jobs} 个任务同时进行")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+            futures = [ex.submit(work, (i, item))
+                       for i, item in enumerate(items, start=start)]
+            for fut in concurrent.futures.as_completed(futures):
+                i, rc = fut.result()
+                results[i] = rc
 
+    ok_count = sum(1 for rc in results.values() if rc == 0)
+    skip_count = sum(1 for rc in results.values() if rc == 99)
+    fail_count = sum(1 for rc in results.values() if rc not in (0, 99))
     log(f"批量完成: 成功 {ok_count} / 跳过 {skip_count} / 失败 {fail_count}")
     return 0 if fail_count == 0 else 1
 
 
-def download_one(url, args, proxy, title_override=None):
-    """下载单个视频。返回 0=成功, 99=已存在跳过, 1=失败。"""
+# ---------- 下载流水线（视频 / 音频共用） ----------
+
+def download_media(url, args, proxy, title_override=None):
+    """
+    统一的下载流水线：视频与音频走同一条路径。
+
+    步骤：解析格式 → 下载各流 → 流复制封装 → 写元数据 → 校验时长。
+    扩展名由**实际选中的流**决定，避免「.m4a 里装的是 WebM」。
+    """
+    if args.audio_only:
+        selector = args.format or AUDIO_SELECTOR
+    else:
+        selector = args.format or QUALITY_MAP.get(args.quality, QUALITY_MAP["best"])
+
+    # 出口绑定：取直链的出口必须与下载的出口一致。
+    #
+    # googlevideo 的直链里嵌了「解析这条直链时用的出口 IP」（ip=...）。
+    # 如果直链是直连解析的、下载却走代理（或反过来），IP 对不上就是 403。
+    # 所以这里先定下下载用的代理，再用**同一个代理**去解析直链。
+    #
+    # 另外下载阶段一定要用代理 —— googlevideo 的域名同样被 DNS 污染，
+    # 元信息直连能拿到不代表媒体直链直连能拿到（aria2 会一直挂到超时）。
+    dl_proxy = proxy or cached_proxy()
+    if not dl_proxy:
+        log("  ⚠️ 未找到可用代理，直连可能因 DNS 污染失败")
+
+    # 一次调用同时拿到元信息、选中的格式和直链。
     try:
-        info = get_info(url, proxy)
+        info = get_info(url, dl_proxy, fmt=selector, extra=args.ytdlp_arg)
     except NET_ERRORS as e:
         log(f"  获取信息失败: {e}")
         return 1
 
     title = safe_name(title_override or info.get("title", "video"))
     duration = info.get("duration", 0)
-    final = os.path.join(args.dir, title + ".mp4")
 
-    # 已完成则跳过（时长接近即视为完成）
+    formats = [f for f in selected_formats(info) if f.get("url")]
+    if not formats:
+        log("  未解析到可用格式")
+        return 1
+
+    video_fmts = [f for f in formats if f.get("vcodec") not in (None, "none")]
+    audio_fmts = [f for f in formats if f.get("acodec") not in (None, "none")]
+
+    if video_fmts and audio_fmts:
+        ext = pick_container(video_fmts[0], audio_fmts[0])
+    elif video_fmts:
+        ext = pick_container(video_fmts[0], None)
+    else:
+        ext = pick_container(None, audio_fmts[0] if audio_fmts else None)
+
+    out_base = args.output or title
+    final = os.path.join(args.dir, out_base + "." + ext)
+
+    # 已完成则跳过
     if os.path.exists(final) and os.path.getsize(final) > 0:
-        try:
-            d = float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                           "-of", "default=noprint_wrappers=1:nokey=1", final],
-                          timeout=60, capture=True).strip())
-            if not duration or abs(d - duration) < 5:
-                log(f"  已存在且完整 ({d:.0f}s)，跳过")
-                return 99
+        d = probe_duration(final)
+        if d is not None and (not duration or abs(d - duration) < 5):
+            log(f"  已存在且完整 ({d:.0f}s)，跳过")
+            return 99
+        if d is not None:
             log(f"  已存在但时长不符 ({d:.0f}s vs {duration}s)，重下")
             os.remove(final)
-        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as e:
-            log(f"  已有文件无法校验，按需重下: {e}")
 
-    fmt = args.format or QUALITY_MAP.get(args.quality, "137+140")
+    metadata = {}
+    if args.embed_metadata:
+        metadata = {
+            "title": info.get("title") or title,
+            "artist": info.get("uploader") or info.get("channel") or "",
+            "album": info.get("extractor_key") or "YouTube",
+        }
+        if info.get("description"):
+            metadata["comment"] = info["description"][:2000]
+
+    # 封面只对视频有意义（音频容器塞图片没有意义）
+    thumb_path = None
+    if args.embed_thumbnail and video_fmts:
+        thumb_url = info.get("thumbnail")
+        if thumb_url:
+            fd, cand = tempfile.mkstemp(suffix=".jpg")
+            os.close(fd)
+            if download_file(thumb_url, cand, proxy):
+                thumb_path = cand
+            else:
+                try:
+                    os.remove(cand)
+                except OSError:
+                    pass
+        if not thumb_path:
+            log("  ⚠️ 封面下载失败，跳过封面嵌入")
+
+    base = os.path.join(args.dir, out_base)
+    jobs = []
+    for f in formats:
+        suffix = ".video.part" if f.get("vcodec") not in (None, "none") else ".audio.part"
+        jobs.append((f["url"], base + suffix))
+
+    # 只有一条流时它自带音视频，不需要再拆。
+    single = len(jobs) == 1
 
     try:
-        urls = get_direct_urls(url, fmt, proxy)
-    except NET_ERRORS as e:
-        log(f"  获取直链失败: {e}")
-        return 1
-    if not urls:
-        return 1
+        for u, dest in jobs:
+            exp = remote_size(u, dl_proxy)
+            if exp:
+                log(f"  期望大小 {exp/1048576:.1f} MB")
+            else:
+                log("  无法获取大小（跳过校验）")
+            ok, err = aria2_download(u, dest, dl_proxy, args.connections, exp,
+                                     args.headers)
+            if not ok:
+                log(f"  下载失败: {err}")
+                return 1
 
-    base = os.path.join(args.dir, title)
-    parts = []
-    if len(urls) == 2:
-        parts = [(urls[0], base + ".video.part"), (urls[1], base + ".audio.part")]
-    else:
-        parts = [(urls[0], base + ".video.part")]
+        if single:
+            remux_single(jobs[0][1], final, metadata, thumb_path)
+        else:
+            remux(jobs[0][1], jobs[1][1], final, metadata, thumb_path)
 
-    for u, dest in parts:
-        exp = remote_size(u, proxy)
-        ok, err = aria2_download(u, dest, proxy, args.connections, exp)
-        if not ok:
-            log(f"  下载失败: {err}")
-            return 1
-
-    if len(parts) == 2:
-        try:
-            remux(parts[0][1], parts[1][1], final)
-        except NET_ERRORS as e:
-            log(f"  封装失败: {e}")
-            return 1
         if not args.keep_parts:
-            for _, p in parts:
+            for _, p in jobs:
                 for f in (p, p + ".aria2"):
                     if os.path.exists(f):
                         os.remove(f)
-    else:
-        os.rename(parts[0][1], final)
+    finally:
+        if thumb_path and os.path.exists(thumb_path):
+            os.remove(thumb_path)
 
-    try:
-        d = float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                       "-of", "default=noprint_wrappers=1:nokey=1", final],
-                      timeout=60, capture=True).strip())
+    d = probe_duration(final)
+    if d is not None:
         if duration and abs(d - duration) > 5:
             log(f"  ⚠️ 时长不符 ({d:.0f}s vs {duration}s)")
             return 1
         log(f"  ✓ 完成 {d:.0f}秒 / {os.path.getsize(final)/1048576:.1f} MB")
-    except NET_ERRORS as e:
-        log(f"  校验失败: {e}")
+    else:
+        log(f"  ✓ 完成 / {os.path.getsize(final)/1048576:.1f} MB")
+    log(f"  文件: {final}")
     return 0
+
+
+def download_one(url, args, proxy, title_override=None):
+    """下载单个视频（统一入口）。返回 0=成功, 99=已存在跳过, 1=失败。"""
+    # 锁的 key 是**最终输出文件名**，不是标题 ——
+    # 两个不同 URL 但指定同一个 --output 时，产物是同一个文件，
+    # 必须互斥。按标题锁会漏掉这种情况。
+    lock = TargetLock(os.path.join(
+        args.dir, safe_name(args.output or title_override or "video")))
+    if not lock.acquire():
+        log("  ⚠️ 另一个进程正在处理同一目标，跳过")
+        return 99
+    try:
+        return download_media(url, args, proxy, title_override)
+    finally:
+        lock.release()
+
+
+# ---------- 配置 ----------
+
+def load_config_args(path):
+    """
+    读取配置文件，返回参数列表（可直接喂给 argparse）。
+
+    格式：每行一个参数，# 之后为注释。
+      --quality 720
+      --proxy http://127.0.0.1:7897
+    """
+    argv = []
+    if not path or not os.path.isfile(path):
+        return argv
+    try:
+        with open(path, encoding="utf-8") as f:
+            for raw in f:
+                line = raw.split("#", 1)[0].strip()
+                if not line or not line.startswith("-"):
+                    continue
+                # shlex 而非 split：带空��的值（如 "Referer: https://..."）
+                # 必须整体作为一个参数，否则会被拆成两个 token。
+                try:
+                    argv += shlex.split(line)
+                except ValueError:
+                    argv += line.split()
+    except OSError:
+        pass
+    return argv
+
+
+def scan_config_path(argv):
+    """从命令行里找 --config 的值（要在正式解析之前拿）。"""
+    for i, tok in enumerate(argv):
+        if tok == "--config" and i + 1 < len(argv):
+            return argv[i + 1]
+        if tok.startswith("--config="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def default_config_path():
+    env = os.environ.get("YTDLP_FAST_CONFIG")
+    if env:
+        return env
+    return os.path.join(os.path.expanduser("~"), ".config", "ytdlp-fast", "config")
 
 
 # ---------- 主流程 ----------
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser(add_help=True)
     ap.add_argument("url")
     ap.add_argument("-f", "--format", default=None,
-                    help="格式，如 137+140；也可用 best/720/480/360")
+                    help="格式选择器，如 137+140 或 bv*[height<=1080]+ba")
     ap.add_argument("-o", "--output", default=None, help="输出文件名（不含扩展名）")
-    ap.add_argument("-d", "--dir", default=ATTACHMENTS, help="输出目录")
-    ap.add_argument("--proxy", default=None, help="代理，如 http://127.0.0.1:10808")
+    ap.add_argument("-d", "--dir", default=None, help="输出目录")
+    ap.add_argument("--proxy", default=None,
+                    help="代理，如 http://127.0.0.1:7897（socks5:// 会自动转 http://）")
     ap.add_argument("--quality", default="best",
                     choices=list(QUALITY_MAP.keys()), help="画质档位")
-    ap.add_argument("--audio-only", action="store_true", help="只下音频并转 mp3")
+    ap.add_argument("--audio-only", action="store_true", help="只下音频")
     ap.add_argument("--list", action="store_true", help="列出所有可用格式")
     ap.add_argument("--keep-parts", action="store_true", help="保留中间流文件")
     ap.add_argument("--connections", type=int, default=16, help="并发连接数")
@@ -431,8 +967,77 @@ def main():
     ap.add_argument("--playlist-end", type=int, default=None, help="批量模式结束序号")
     ap.add_argument("--sleep-interval", type=int, default=0,
                     help="批量模式每条之间的等待秒数（礼貌抓取）")
-    args = ap.parse_args()
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="批量模式并发数（>1 时同目标自动加锁互斥）")
+    ap.add_argument("--config", default=None, help="配置文件路径")
+    ap.add_argument("--download-archive", default=None, metavar="FILE",
+                    help="下载归档文件：已下载的条目记在里面，"
+                         "重跑时自动跳过（格式与 yt-dlp 兼容）")
+    ap.add_argument("--player-client", default=None, metavar="CLIENT",
+                    help="YouTube 播放客户端，如 web / tv / visionos / android_vr。"
+                         "默认的 web 客户端对某些视频会 403，"
+                         "换 visionos 常能解决")
+    ap.add_argument("--ytdlp-arg", action="append", default=[],
+                    metavar="ARG",
+                    help="透传给 yt-dlp 的额外参数（可重复）。"
+                         "要带 flag 名，如 "
+                         "--ytdlp-arg=--extractor-args "
+                         "--ytdlp-arg=youtube:player_client=visionos。"
+                         "值以 - 开头时必须用 = 号。"
+                         "注意：只对**取信息阶段**生效（如 --extractor-args、"
+                         "--cookies-from-browser、--geo-bypass）；"
+                         "--write-subs 这类写文件的后处理参数不生效，"
+                         "因为本工具自己下载，不走 yt-dlp 的下载器")
+    ap.add_argument("--header", action="append", default=[],
+                    metavar="'Name: Value'",
+                    help="附加 HTTP 请求头，如 'Referer: https://...'（可重复）")
+    ap.add_argument("--embed-metadata", action="store_true",
+                    help="把标题/UP主等写入视频元数据")
+    ap.add_argument("--embed-thumbnail", action="store_true",
+                    help="嵌入封面图")
+    return ap
 
+
+def parse_headers(header_list):
+    """把 ['Referer: x', 'Cookie: y'] 解析成 dict。"""
+    headers = {}
+    for item in header_list or []:
+        if ":" not in item:
+            continue
+        name, value = item.split(":", 1)
+        name = name.strip()
+        value = value.strip()
+        if name:
+            headers[name] = value
+    return headers
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    ap = build_parser()
+
+    # 配置文件提供默认值，命令行覆盖配置文件。
+    # 实现方式：把配置参数放在命令行参数**之前**解析 ——
+    # argparse 对同一个 store 选项，后出现的值覆盖先出现的，
+    # 所以命令行天然优先（与 BBDown 的处理方式一致）。
+    cfg_path = scan_config_path(argv) or default_config_path()
+    cfg_argv = load_config_args(cfg_path)
+    if cfg_argv:
+        log(f"已加载配置文件: {cfg_path}")
+
+    args = ap.parse_args(cfg_argv + argv)
+    args.headers = parse_headers(args.header)
+
+    # --player-client 是 --extractor-args 的便捷写法。
+    # 默认的 web 客户端对某些视频会 403（实测：某视频 web 403、visionos 正常），
+    # 所以这里把它翻译成 yt-dlp 认识的参数。
+    if args.player_client:
+        args.ytdlp_arg = (["--extractor-args",
+                           f"youtube:player_client={args.player_client}"]
+                          + list(args.ytdlp_arg))
+
+    if args.dir is None:
+        args.dir = default_output_dir()
     os.makedirs(args.dir, exist_ok=True)
 
     # 0) 批量模式：整个频道 / 播放列表
@@ -441,10 +1046,11 @@ def main():
 
     # 1) 连接方式：直连优先，失败再找代理
     proxy = args.proxy
+    info = None
     if not proxy:
         log("尝试直连…")
         try:
-            info = get_info(args.url, None)
+            info = get_info(args.url, None, extra=args.ytdlp_arg)
             log("直连可用")
         except NET_ERRORS:
             log("直连失败，探测本地代理…")
@@ -453,12 +1059,18 @@ def main():
                 log("未发现可用代理，且直连不通 —— 确认 V2Ray/代理已开启")
                 return 2
             log(f"找到可用代理: {proxy}")
-            info = get_info(args.url, proxy)
+    else:
+        proxy = normalize_proxy(proxy)
+        log(f"使用代理: {proxy}")
 
-    # 2) 元信息
-    if proxy and args.proxy:
-        log("获取视频信息…")
-        info = get_info(args.url, proxy)
+    # 2) 元信息（用于展示标题/时长）
+    try:
+        if info is None:
+            info = get_info(args.url, proxy, extra=args.ytdlp_arg)
+    except NET_ERRORS as e:
+        log(f"获取信息失败: {e}")
+        return 1
+
     title = safe_name(info.get("title", "video"))
     duration = info.get("duration", 0)
     log(f"标题: {title}")
@@ -474,118 +1086,18 @@ def main():
             log(f"  {f['format_id']:>6}  {f.get('height')}p  {fs/1048576:8.1f} MB  {f.get('ext')}")
         return 0
 
-    # 3) 音频模式
-    if args.audio_only:
-        # 优先挑 m4a(140) 或 opus(251)，它们体积小且兼容性好
-        preferred = {"140", "251", "249", "250"}
-        candidates = [
-            f for f in info.get("formats", [])
-            if f.get("acodec") != "none"
-            and f.get("vcodec") == "none"
-            and f.get("format_id") in preferred
-        ]
-        best_audio = "140"
-        if candidates:
-            best_audio = max(
-                candidates,
-                key=lambda f: f.get("filesize") or f.get("filesize_approx") or 0,
-            )["format_id"]
-        out_base = args.output or title
-        final = os.path.join(args.dir, out_base + ".m4a")
-        log(f"下载音频 ({best_audio}) → {final}")
-        dl_proxy = args.proxy or cached_proxy()
-        urls = get_direct_urls(args.url, best_audio, dl_proxy)
-        if not urls:
-            log("获取直链失败")
-            return 1
-        tmp = os.path.join(args.dir, out_base + ".audio.part")
-        exp = remote_size(urls[0], dl_proxy)
-        ok, err = aria2_download(urls[0], tmp, dl_proxy, args.connections, exp)
-        if not ok:
-            log(f"下载失败: {err}")
-            return 1
-        shutil.move(tmp, final)
-        log(f"完成: {final}")
-        return 0
-
-    # 4) 视频格式
-    fmt = args.format
-    if not fmt:
-        fmt = QUALITY_MAP.get(args.quality, "137+140")
-
-    log(f"使用格式: {fmt}")
-
-    # 直链的域名（googlevideo 等）常被 DNS 污染 → 下载阶段必须有代理
-    # 关键：直链 URL 里绑定了出口 IP（ip=...），
-    #      所以「取直链」和「下载」必须走同一个出口，否则 IP 不匹配会被拒。
-    dl_proxy = args.proxy or cached_proxy()
-    if not dl_proxy:
-        log("⚠️  未找到可用代理。直连下载在 DNS 污染环境下可能失败，"
-            "请确认 V2Ray/代理已开启（默认 http://127.0.0.1:10808）")
-
-    # 取直链与下载走同一个出口
-    urls = get_direct_urls(args.url, fmt, dl_proxy)
-
-    if len(urls) < 1:
-        log("获取直链失败")
-        return 1
-
-    out_base = args.output or title
-    video_part = os.path.join(args.dir, out_base + ".video.part")
-    audio_part = os.path.join(args.dir, out_base + ".audio.part")
-
-    # 5) 下载（带完整性校验）
-    if len(urls) == 2:
-        jobs = [(urls[0], video_part), (urls[1], audio_part)]
-    else:
-        jobs = [(urls[0], video_part)]
-
-    for u, dest in jobs:
-        size = os.path.getsize(dest) if os.path.exists(dest) else 0
-        log(f"下载 → {os.path.basename(dest)} (已有 {size/1048576:.0f} MB)")
-
-        exp = remote_size(u, dl_proxy)
-        if exp:
-            log(f"  期望大小 {exp/1048576:.1f} MB")
-        else:
-            log("  无法获取大小（跳过校验）")
-
-        ok, err = aria2_download(u, dest, dl_proxy, args.connections, exp)
-        if not ok:
-            log(f"下载失败: {err}")
-            return 1
-        log(f"  完成 {os.path.getsize(dest)/1048576:.1f} MB")
-
-    # 6) 合并
-    if len(jobs) == 2:
-        final = os.path.join(args.dir, out_base + ".mp4")
-        log("封装中（-c copy 流复制，几十秒）…")
-        remux(video_part, audio_part, final)
-        log(f"完成: {final}")
-        if not args.keep_parts:
-            for p in (video_part, audio_part):
-                if os.path.exists(p):
-                    os.remove(p)
-    else:
-        final = video_part.replace(".video.part", ".mp4")
-        os.rename(video_part, final)
-        log(f"完成: {final}")
-
-    # 7) 校验
+    # 3) 下载（视频 / 音频共用同一条流水线）
+    # 锁的 key 用 --output（优先）或标题 —— 与 download_one() 保持一致，
+    # 保证「不同 URL + 同一个 --output」也会互斥。
+    lock = TargetLock(os.path.join(
+        args.dir, safe_name(args.output or title)))
+    if not lock.acquire():
+        log("⚠️ 另一个进程正在处理同一目标，退出")
+        return 99
     try:
-        dur = run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                   "-of", "default=noprint_wrappers=1:nokey=1", final],
-                  timeout=120, capture=True).strip()
-        log(f"校验: 时长 {float(dur):.1f} 秒 / 原视频 {duration:.1f} 秒")
-        if duration and abs(float(dur) - duration) > 5:
-            log("⚠️  时长不符！可能下载不完整")
-        else:
-            log("✓ 时长匹配")
-    except NET_ERRORS as e:
-        log(f"校验失败（不影响成品）: {e}")
-
-    log(f"大小: {os.path.getsize(final)/1048576:.1f} MB")
-    return 0
+        return download_media(args.url, args, proxy)
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":

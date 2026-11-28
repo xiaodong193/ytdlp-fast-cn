@@ -8,13 +8,21 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # 3.9 is excluded: actions/setup-python no longer provides it
-        # on current runner images.
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        # 3.10 is excluded: current yt-dlp requires Python >= 3.11, so a
+        # 3.10 job would silently install an older yt-dlp and test an
+        # unsupported combination (CI green, coverage illusory).
+        os: [ubuntu-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+        include:
+          # macOS is a primary target: the script ships a lsof-based
+          # port probe and a non-/var/minis default output directory
+          # specifically for it, so it must be exercised on macOS.
+          - os: macos-latest
+            python-version: "3.12"
 
     steps:
       - uses: actions/checkout@v4
@@ -41,6 +49,8 @@ jobs:
           python ytdlp-fast.py --help
           python ytdlp-fast.py --help | grep -q -- "--playlist"
           python ytdlp-fast.py --help | grep -q -- "--quality"
+          python ytdlp-fast.py --help | grep -q -- "--jobs"
+          python ytdlp-fast.py --help | grep -q -- "--ytdlp-arg"
 
   lint:
     runs-on: ubuntu-latest
@@ -60,7 +70,7 @@ jobs:
         # The ruleset is pinned in pyproject.toml, so a ruff upgrade
         # cannot silently change what CI enforces.
         #
-        # No `ruff format --check` step: the formatter would rewrite
+        # No "ruff format --check" step: the formatter would rewrite
         # aligned continuation lines and the hand-aligned log output
         # throughout the script. Lint catches real defects; formatting
         # is left to the author.
@@ -73,3 +83,10 @@ jobs:
           ruff check --show-settings . | grep -q "pyproject.toml" \
             || (echo "pyproject.toml ruleset not picked up" && exit 1)
           ruff check .
+
+      - name: Verify the declared Python floor is honest
+        # requires-python must match what current yt-dlp actually needs.
+        run: |
+          python -c "import sys; assert sys.version_info >= (3, 11)"
+          grep -q 'requires-python = ">=3.11"' pyproject.toml \
+            || (echo "pyproject.toml requires-python must be >=3.11" && exit 1)
