@@ -12,7 +12,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        # 3.9 is excluded: actions/setup-python no longer provides it
+        # on current runner images.
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@v4
@@ -25,7 +27,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install yt-dlp yt-dlp-ejs requests curl_cffi ruff
+          python -m pip install yt-dlp yt-dlp-ejs requests curl_cffi
 
       - name: Syntax check
         run: python -m py_compile ytdlp-fast.py
@@ -44,9 +46,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Install ruff
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ruff
 
       - name: Lint
         # The ruleset is pinned in pyproject.toml, so a ruff upgrade
@@ -57,3 +65,11 @@ jobs:
         # throughout the script. Lint catches real defects; formatting
         # is left to the author.
         run: ruff check .
+
+      - name: Verify the pinned ruleset is in effect
+        # Guards against pyproject.toml being ignored or renamed: if the
+        # ruleset silently fell back to ruff's defaults, this fails.
+        run: |
+          ruff check --show-settings . | grep -q "pyproject.toml" \
+            || (echo "pyproject.toml ruleset not picked up" && exit 1)
+          ruff check .
