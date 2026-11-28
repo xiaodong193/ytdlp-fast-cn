@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@v4
@@ -25,18 +25,20 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install yt-dlp yt-dlp-ejs requests curl_cffi
+          python -m pip install yt-dlp yt-dlp-ejs requests curl_cffi ruff
 
       - name: Syntax check
         run: python -m py_compile ytdlp-fast.py
 
       - name: Unit tests
-        run: python -m unittest discover -s tests -v
+        run: |
+          python -m unittest discover -s tests -v
 
       - name: CLI smoke test
         run: |
           python ytdlp-fast.py --help
           python ytdlp-fast.py --help | grep -q -- "--playlist"
+          python ytdlp-fast.py --help | grep -q -- "--quality"
 
   lint:
     runs-on: ubuntu-latest
@@ -45,7 +47,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
       - name: Lint
-        run: |
-          python -m pip install ruff
-          ruff check ytdlp-fast.py
+        # The ruleset is pinned in pyproject.toml, so a ruff upgrade
+        # cannot silently change what CI enforces.
+        #
+        # No `ruff format --check` step: the formatter would rewrite
+        # aligned continuation lines and the hand-aligned log output
+        # throughout the script. Lint catches real defects; formatting
+        # is left to the author.
+        run: ruff check .
