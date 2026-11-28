@@ -1,0 +1,44 @@
+[project]
+name = "ytdlp-fast-cn"
+version = "0.1.0"
+description = "Fast, resilient video downloader for censored networks"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+keywords = ["yt-dlp", "aria2", "downloader", "youtube", "censorship", "proxy"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Video",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+# 固定规则集 —— 不依赖 ruff 的默认配置，
+# 否则 ruff 升级改变默认规则会让 CI 突然变红。
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes (未使用导入/变量、undefined name)
+    "I",    # import 排序
+    "B",    # bugbear
+    "C4",   # comprehensions
+    "UP",   # pyupgrade
+]
+ignore = [
+    "E501",    # 行长由 formatter 处理
+    "B008",    # 函数调用默认值（argparse 惯用法）
+]
+
+[tool.ruff.lint.per-file-ignores]
+# 测试文件用 mock，异常断言需要宽捕获
+"tests/*" = ["B011", "BLE001"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["ytdlp_fast"]

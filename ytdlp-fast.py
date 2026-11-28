@@ -22,10 +22,8 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
-import tempfile
 import time
 
 # ---------- 常量 ----------
@@ -48,6 +46,10 @@ QUALITY_MAP = {
 
 WORKSPACE = "/var/minis/workspace"
 ATTACHMENTS = "/var/minis/attachments"
+
+# 网络调用、文件操作、子进程可能抛出的异常。
+# 刻意不使用裸 Exception —— 单一视频失败不应中断整个批量任务。
+NET_ERRORS = (RuntimeError, OSError, ValueError, subprocess.SubprocessError)
 
 _PROXY_CACHE = {}
 
@@ -73,13 +75,14 @@ def run(cmd, timeout=None, capture=False, check=True):
             capture_output=capture,
             text=True,
             timeout=timeout,
+            check=False,
         )
         if check and r.returncode != 0:
             err = (r.stderr or "")[-500:] if capture else ""
             raise RuntimeError(f"命令失败 ({r.returncode}): {err}")
         return r.stdout if capture else r.returncode
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"命令超时: {' '.join(cmd[:3])}")
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"命令超时: {' '.join(cmd[:3])}") from e
 
 
 def listening_ports():
@@ -122,9 +125,10 @@ def detect_proxy(host=DEFAULT_PROXY_HOST, ports=None, timeout=6):
                 ["curl", "-s", "-o", "/dev/null", "--max-time", str(timeout),
                  "-x", url, "https://www.youtube.com/"],
                 capture_output=True, text=True, timeout=timeout + 3,
+                check=False,
             )
             return (p, r.returncode == 0)
-        except Exception:
+        except NET_ERRORS:
             return (p, False)
 
     # 分批并行，避免同时开太多连接
@@ -155,7 +159,8 @@ def get_direct_urls(url, fmt, proxy=None):
     """拿指定格式的真实直链。返回 [(url, format_id, ext, filesize)]"""
     cmd = ytdlp_base(proxy) + ["-f", fmt, "-g", "--no-playlist", url]
     out = run(cmd, timeout=300, capture=True)
-    urls = [l.strip() for l in out.strip().splitlines() if l.strip().startswith("http")]
+    urls = [line.strip() for line in out.strip().splitlines()
+            if line.strip().startswith("http")]
     return urls
 
 
@@ -169,7 +174,7 @@ def remote_size(url, proxy=None):
         out = run(cmd, timeout=25, capture=True)
         sizes = re.findall(r"[Cc]ontent-[Ll]ength:\s*(\d+)", out)
         return int(sizes[-1]) if sizes else None
-    except Exception:
+    except NET_ERRORS:
         return None
 
 
@@ -198,7 +203,8 @@ def aria2_download(url, out_path, proxy=None, connections=16, expect_size=None):
     args.append(url)
 
     try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=7200)
+        r = subprocess.run(args, capture_output=True, text=True,
+                           timeout=7200, check=False)
         err = (r.stderr or "")[-400:]
         if r.returncode != 0:
             return False, err
@@ -216,7 +222,8 @@ def aria2_download(url, out_path, proxy=None, connections=16, expect_size=None):
                     os.remove(f)
             args2 = args[:-1] + [url]
             try:
-                r2 = subprocess.run(args2, capture_output=True, text=True, timeout=7200)
+                subprocess.run(args2, capture_output=True, text=True,
+                             timeout=7200, check=False)
                 actual = os.path.getsize(out_path) if os.path.exists(out_path) else 0
                 if actual != expect_size:
                     return False, f"大小仍不符: {actual} != {expect_size}"
@@ -280,7 +287,7 @@ def playlist_mode(args):
         log("尝试直连列播放列表…")
         try:
             items = list_playlist(args.url, None)
-        except Exception:
+        except NET_ERRORS:
             log("直连失败，且未找到可用代理")
             return 2
     else:
@@ -314,7 +321,7 @@ def playlist_mode(args):
                 skip_count += 1
             else:
                 fail_count += 1
-        except Exception as e:
+        except NET_ERRORS as e:
             log(f"  失败: {e}")
             fail_count += 1
 
@@ -329,7 +336,7 @@ def download_one(url, args, proxy, title_override=None):
     """下载单个视频。返回 0=成功, 99=已存在跳过, 1=失败。"""
     try:
         info = get_info(url, proxy)
-    except Exception as e:
+    except NET_ERRORS as e:
         log(f"  获取信息失败: {e}")
         return 1
 
@@ -348,14 +355,14 @@ def download_one(url, args, proxy, title_override=None):
                 return 99
             log(f"  已存在但时长不符 ({d:.0f}s vs {duration}s)，重下")
             os.remove(final)
-        except Exception:
-            pass
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as e:
+            log(f"  已有文件无法校验，按需重下: {e}")
 
     fmt = args.format or QUALITY_MAP.get(args.quality, "137+140")
 
     try:
         urls = get_direct_urls(url, fmt, proxy)
-    except Exception as e:
+    except NET_ERRORS as e:
         log(f"  获取直链失败: {e}")
         return 1
     if not urls:
@@ -378,7 +385,7 @@ def download_one(url, args, proxy, title_override=None):
     if len(parts) == 2:
         try:
             remux(parts[0][1], parts[1][1], final)
-        except Exception as e:
+        except NET_ERRORS as e:
             log(f"  封装失败: {e}")
             return 1
         if not args.keep_parts:
@@ -397,7 +404,7 @@ def download_one(url, args, proxy, title_override=None):
             log(f"  ⚠️ 时长不符 ({d:.0f}s vs {duration}s)")
             return 1
         log(f"  ✓ 完成 {d:.0f}秒 / {os.path.getsize(final)/1048576:.1f} MB")
-    except Exception as e:
+    except NET_ERRORS as e:
         log(f"  校验失败: {e}")
     return 0
 
@@ -439,7 +446,7 @@ def main():
         try:
             info = get_info(args.url, None)
             log("直连可用")
-        except Exception:
+        except NET_ERRORS:
             log("直连失败，探测本地代理…")
             proxy = cached_proxy()
             if not proxy:
@@ -469,13 +476,20 @@ def main():
 
     # 3) 音频模式
     if args.audio_only:
+        # 优先挑 m4a(140) 或 opus(251)，它们体积小且兼容性好
+        preferred = {"140", "251", "249", "250"}
+        candidates = [
+            f for f in info.get("formats", [])
+            if f.get("acodec") != "none"
+            and f.get("vcodec") == "none"
+            and f.get("format_id") in preferred
+        ]
         best_audio = "140"
-        for f in info.get("formats", []):
-            if f.get("acodec") != "none" and f.get("vcodec") == "none":
-                if f.get("abr", 0) and (f.get("abr") > 128 or best_audio == "140"):
-                    if f.get("format_id") in ("140", "251", "249", "250", "251"):
-                        best_audio = f["format_id"]
-                        break
+        if candidates:
+            best_audio = max(
+                candidates,
+                key=lambda f: f.get("filesize") or f.get("filesize_approx") or 0,
+            )["format_id"]
         out_base = args.output or title
         final = os.path.join(args.dir, out_base + ".m4a")
         log(f"下载音频 ({best_audio}) → {final}")
@@ -567,7 +581,7 @@ def main():
             log("⚠️  时长不符！可能下载不完整")
         else:
             log("✓ 时长匹配")
-    except Exception as e:
+    except NET_ERRORS as e:
         log(f"校验失败（不影响成品）: {e}")
 
     log(f"大小: {os.path.getsize(final)/1048576:.1f} MB")
@@ -580,6 +594,6 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         log("已中断")
         sys.exit(130)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 顶层兜底，任何意外都应报告而非静默
         log(f"错误: {e}")
         sys.exit(1)

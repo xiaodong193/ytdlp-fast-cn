@@ -8,7 +8,6 @@ suite runs in CI without a proxy or network access.
 
 import importlib.util
 import os
-import sys
 import tempfile
 import unittest
 from unittest import mock
