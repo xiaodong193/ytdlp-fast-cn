@@ -362,53 +362,6 @@ through to yt-dlp during the metadata stage:
 
 ---
 
-**Symptom**
-
-Metadata resolves fine (title, duration, formats all show up), but the download
-dies with:
-
-```
-errorCode=22 The response status is not successful. status=403
-```
-
-**Why**
-
-YouTube rejected the media URL for the **player client** that resolved it.
-The default `web` client is the most heavily rate-limited; some videos are
-simply not served to it. This is a YouTube-side decision — the same URL
-downloads correctly through plain yt-dlp, which may pick a different client.
-
-It is **not** a DNS, proxy, or egress problem: the URL embeds the resolving
-egress IP (`ip=...`), and that IP matches the proxy's exit.
-
-**Fix**
-
-Pick a different client:
-
-```bash
-./ytdlp-fast.py "URL" --player-client visionos
-```
-
-Verified on one video: `web` → 403 every time; `visionos` → downloaded
-316.9 MB, 969 s, decode clean.
-
-Clients worth trying: `visionos`, `tv`, `web_safari`, `mweb`.
-(`android_vr` needs a PO token and will refuse outright.)
-
-For anything beyond client selection, `--ytdlp-arg` passes options straight
-through to yt-dlp during the metadata stage:
-
-```bash
-./ytdlp-fast.py "URL" --ytdlp-arg=--extractor-args \
-    --ytdlp-arg="youtube:player_client=visionos"
-```
-
-> Note: `--ytdlp-arg` takes the **flag name as one argument and its value as
-> another**. Passing only the value makes yt-dlp treat it as a URL
-> (`Unsupported url scheme: youtube`).
-
----
-
 ## 12. When everything is blocked
 
 If DNS poisoning, SNI blocking, and egress pinning all hit at once, the
