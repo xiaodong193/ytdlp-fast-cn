@@ -19,6 +19,7 @@ Final mux (`-c copy`, no re-encode) of the same file: **45 s**.
 
 ## Contents
 
+- [Why this exists](#why-this-exists)
 - [Features](#features)
 - [Getting started](#getting-started)
   - [Requirements](#requirements)
@@ -42,6 +43,19 @@ Final mux (`-c copy`, no re-encode) of the same file: **45 s**.
 - [Development](#development)
 - [Verified on](#verified-on)
 - [License](#license)
+
+## Why this exists
+
+The default `yt-dlp` invocation breaks down in four ways on a censored network. Each one has a specific fix, and missing any of them means the download silently produces a truncated file.
+
+| # | Problem | Symptom | Fix here |
+|---|---|---|---|
+| 1 | **DNS poisoning** | `www.youtube.com` resolves to a Facebook IP; TLS handshake resets | Route through a local proxy so DNS resolves server-side |
+| 2 | **SNI-level blocking** | `curl` reports `Recv failure: Connection reset by peer` | Same — traffic must exit via the proxy node |
+| 3 | **Single-connection throughput** | ~150 KB/s on a 1.1 GB file = ~2 hours | `aria2c` with 16 concurrent segments (~1.6 MB/s) |
+| 4 | **Silent truncation** | Output plays, but is only 45% of the original length | Verify `Content-Length` against bytes on disk |
+
+Problem 4 is the nastiest: `ffmpeg` and `aria2` both exit with **code 0** on a partial file. Without an explicit length check you get a corrupt video that looks fine.
 
 ## Features
 
@@ -160,7 +174,7 @@ Tiers are expressed as **height caps plus a container/codec preference**, not as
 
 **Why not hardcoded itags.** YouTube format IDs are per-video, not universal: `137` is 1080p**30fps**, but a 60fps video's 1080p is `299`. Pinning `137+140` makes `--quality 1080` fail outright on 60fps footage with `Requested format is not available`. Letting yt-dlp resolve the itag from a height cap works for both.
 
-Measured on the same source video: 60 fps selects `299+140`, 25 fps selects `137+140`, and a 240p tier selects `18`.
+Measured on live videos (re-checked 2026-11-29, yt-dlp 2026.11.23): 60 fps selects `299+140`, 25 fps selects `137+140`, and the 240p tier selects `133+140`.
 
 If you prefer explicit control, `-f` still takes a raw selector and passes it straight through.
 
