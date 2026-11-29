@@ -8,12 +8,12 @@ ytdlp-fast — 长视频下载器（YouTube / 1000+ 站点）
   3. ffmpeg 合并被截断    → -c copy 全程流复制，不重编码
 
 用法:
-  ./ytdlp-fast <URL>                     # 自动选最优画质
-  ./ytdlp-fast <URL> -f 137+140          # 指定格式（透传 yt-dlp 选择器）
-  ./ytdlp-fast <URL> -o "我的视频"        # 指定输出名
-  ./ytdlp-fast <URL> --proxy http://127.0.0.1:7897
-  ./ytdlp-fast <URL> --audio-only        # 只要音频
-  ./ytdlp-fast <URL> --list              # 只看有哪些格式
+  ./ytdlp-fast.py <URL>                      # 自动选最优画质
+  ./ytdlp-fast.py <URL> -f 137+140           # 指定格式（透传 yt-dlp 选择器）
+  ./ytdlp-fast.py <URL> -o "我的视频"        # 指定输出名
+  ./ytdlp-fast.py <URL> --proxy http://127.0.0.1:7897
+  ./ytdlp-fast.py <URL> --audio-only         # 只要音频
+  ./ytdlp-fast.py <URL> --list               # 只看有哪些格式
 """
 
 import argparse
@@ -957,7 +957,8 @@ def build_parser():
                     help="代理，如 http://127.0.0.1:7897（socks5:// 会自动转 http://）")
     ap.add_argument("--quality", default="best",
                     choices=list(QUALITY_MAP.keys()), help="画质档位")
-    ap.add_argument("--audio-only", action="store_true", help="只下音频")
+    ap.add_argument("--audio-only", action="store_true",
+                    help="只下音频（优先 m4a，没有则 webm）")
     ap.add_argument("--list", action="store_true", help="列出所有可用格式")
     ap.add_argument("--keep-parts", action="store_true", help="保留中间流文件")
     ap.add_argument("--connections", type=int, default=16, help="并发连接数")
