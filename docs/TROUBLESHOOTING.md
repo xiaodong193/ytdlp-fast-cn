@@ -342,8 +342,18 @@ Pick a different client:
 ./ytdlp-fast.py "URL" --player-client visionos
 ```
 
-Verified on one video: `web` → 403 every time; `visionos` → downloaded
-316.9 MB, 969 s, decode clean.
+Verified on `Vh4O04Bpovw` (Yes Theory, 16:09) — re-checked 2026-11-29:
+
+- `--player-client visionos` → clean download: **969.04 s, 316.9 MB**,
+  1920×1080 h264 + AAC, full decode with no errors.
+- The default client path failed **intermittently** on that same video:
+  three attempts died in aria2 with a transfer error, while the very same
+  media URL answered HTTP 206 when re-fetched a minute later — and a retry
+  of the whole command then succeeded (969 s / 316.9 MB).
+
+The rejection is YouTube-side and comes and goes. It is neither a permanent
+block nor a DNS/proxy/egress problem. When you hit it: retry the command
+first, and switch client if it keeps failing.
 
 Clients worth trying: `visionos`, `tv`, `web_safari`, `mweb`.
 (`android_vr` needs a PO token and will refuse outright.)

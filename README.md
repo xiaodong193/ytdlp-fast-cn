@@ -253,7 +253,7 @@ Override explicitly if auto-detection picks the wrong one:
 
 ### When a video returns 403
 
-Some videos reject the default `web` player client with HTTP 403 while other
+Some videos reject the default player client with HTTP 403 while other
 clients work fine. This is a YouTube-side decision, not a network problem — the
 same URL downloads correctly through plain yt-dlp.
 
@@ -263,8 +263,13 @@ Pick a different client:
 ./ytdlp-fast.py "URL" --player-client visionos
 ```
 
-Verified: one video returned 403 with `web` and downloaded fine (316.9 MB,
-969 s, decode clean) with `visionos`.
+Verified on `Vh4O04Bpovw` (re-checked 2026-11-29): `visionos` downloaded
+316.9 MB / 969.04 s, 1920×1080 h264 + AAC, full decode with no errors. The
+default path failed on that video *intermittently* — three attempts died in
+aria2 with a transfer error while the same media URL answered HTTP 206 when
+re-fetched a minute later, and a retry then succeeded. The rejection comes
+and goes: retry first, switch client if it persists. Full details in
+[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ### Tracking what you have downloaded
 

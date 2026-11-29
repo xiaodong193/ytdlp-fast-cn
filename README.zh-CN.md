@@ -251,7 +251,7 @@ chmod +x ytdlp-fast.py
 
 ### 视频报 403 怎么办
 
-有些视频会拒绝默认的 `web` 播放客户端，直接返回 HTTP 403，换个客户端却完全正常。
+有些视频会拒绝默认的播放客户端，直接返回 HTTP 403，换个客户端却完全正常。
 这是 YouTube 侧的判定，不是网络问题——同一个链接用原生 yt-dlp 下得动。
 
 换一个客户端：
@@ -260,7 +260,12 @@ chmod +x ytdlp-fast.py
 ./ytdlp-fast.py "URL" --player-client visionos
 ```
 
-实测：同一个视频用 `web` 返回 403，换 `visionos` 后正常下载（316.9 MB，969 秒，解码无错）。
+实测（视频 `Vh4O04Bpovw`，2026-11-29 复测）：`visionos` 正常下载
+316.9 MB / 969.04 秒，1920×1080 h264 + AAC，全量解码无错。
+同一个视频走默认客户端是**间歇性**失败——连续三次在 aria2 传输阶段报错，
+而同一媒体直链在一分钟后重新取却返回 HTTP 206，重跑整条命令就成功了。
+也就是说是 YouTube 侧的临时拒绝，时有时无：先重试，反复失败再换客户端。
+详见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
 
 ### 下载归档
 
