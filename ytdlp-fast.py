@@ -115,6 +115,8 @@ def run(cmd, timeout=None, capture=False, check=True):
             cmd,
             capture_output=capture,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -190,7 +192,8 @@ def listening_ports():
     try:
         out = subprocess.run(
             ["netstat", "-an"],
-            capture_output=True, text=True, timeout=10, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, check=False,
         ).stdout
     except (OSError, subprocess.SubprocessError):
         out = ""
@@ -208,7 +211,8 @@ def listening_ports():
     try:
         out = subprocess.run(
             ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"],
-            capture_output=True, text=True, timeout=10, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, check=False,
         ).stdout
     except (OSError, subprocess.SubprocessError):
         out = ""
@@ -239,7 +243,8 @@ def detect_proxy(host=DEFAULT_PROXY_HOST, ports=None, timeout=6):
             r = subprocess.run(
                 ["curl", "-s", "-o", "/dev/null", "--max-time", str(timeout),
                  "-x", url, "https://www.youtube.com/"],
-                capture_output=True, text=True, timeout=timeout + 3,
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=timeout + 3,
                 check=False,
             )
             return (p, r.returncode == 0)
@@ -404,6 +409,7 @@ def aria2_download(url, out_path, proxy=None, connections=16, expect_size=None,
 
     def _exec(a):
         return subprocess.run(a, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
                               timeout=7200, check=False)
 
     try:
@@ -772,7 +778,9 @@ def download_media(url, args, proxy, title_override=None):
     try:
         info = get_info(url, dl_proxy, fmt=selector, extra=args.ytdlp_arg)
     except NET_ERRORS as e:
+        import traceback
         log(f"  获取信息失败: {e}")
+        traceback.print_exc()
         return 1
 
     title = safe_name(title_override or info.get("title", "video"))
@@ -1108,5 +1116,7 @@ if __name__ == "__main__":
         log("已中断")
         sys.exit(130)
     except Exception as e:  # noqa: BLE001 - 顶层兜底，任何意外都应报告而非静默
+        import traceback
+        traceback.print_exc()
         log(f"错误: {e}")
         sys.exit(1)
