@@ -14,6 +14,9 @@ ytdlp-fast — 长视频下载器（YouTube / 1000+ 站点）
   ./ytdlp-fast.py <URL> --proxy http://127.0.0.1:7897
   ./ytdlp-fast.py <URL> --audio-only         # 只要音频
   ./ytdlp-fast.py <URL> --list               # 只看有哪些格式
+  ./ytdlp-fast.py <URL> --playlist --sleep-interval 25 --download-archive a.txt
+                                             # 整频道批量（自动风控冷却 + 断点续传）
+  ./ytdlp-fast.py <URL> --cookies cookies.txt # 被 YouTube 风控时用真实身份绕过
 """
 
 import argparse
@@ -26,6 +29,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 # ---------- 常量 ----------
@@ -126,6 +130,120 @@ def run(cmd, timeout=None, capture=False, check=True):
         return r.stdout if capture else r.returncode
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(f"命令超时: {' '.join(cmd[:3])}") from e
+
+
+# ---------- YouTube 风控（bot check） ----------
+
+# 下载条目级返回码（download_media / download_one / playlist_mode 共用）。
+RC_OK = 0        # 成功
+RC_FAIL = 1      # 失败（网络/格式/校验等）
+RC_BLOCKED = 2   # 被 YouTube 风控拦下（bot check）——可重试，需降速
+RC_SKIP = 99     # 已存在 / 被锁占用，跳过
+
+# 实测（232 集频道整包下载）：元信息连续请求 80+ 条后，YouTube 对整个
+# 出口 IP 触发人机验证，错误信息固定含
+# "Sign in to confirm you're not a bot"（撇号可能是弯引号 ’）。
+BOT_CHECK_RE = re.compile(r"Sign in to confirm|confirm you.{0,2}re not a bot",
+                          re.IGNORECASE)
+
+# 撞上风控后的退避节奏：30s → 60s → 120s（共 4 次尝试）。
+# 风控是 IP 级的，通常几十秒到几分钟内解除；立即重试只会火上浇油。
+BOT_CHECK_BACKOFF = (30, 60, 120)
+
+BOT_CHECK_HINT = (
+    "YouTube 风控（bot check）：当前出口 IP 被要求人机验证。缓解办法（按优先级）：\n"
+    "  1) --cookies cookies.txt —— 浏览器导出 Netscape 格式 cookie，用真实身份绕过\n"
+    "  2) 批量模式增大 --sleep-interval（实测 ≥25s 可稳定通过）\n"
+    "  3) 换代理节点 = 换出口 IP；配 --download-archive 重跑可自动续传"
+)
+
+_BOT_HINT_LOCK = threading.Lock()
+_BOT_HINT_SHOWN = False
+
+
+class BotCheckError(RuntimeError):
+    """YouTube 要求人机验证（bot check）。
+
+    是 RuntimeError 的子类，因此现有的 `except NET_ERRORS` 全部照常生效；
+    单独建类是为了让 playlist_mode 能把它和普通失败区分开（降速冷却）。
+    """
+
+
+def is_bot_check(text):
+    """判断一段错误输出是否为 YouTube 风控（bot check）。"""
+    return bool(text) and bool(BOT_CHECK_RE.search(text))
+
+
+def _show_bot_check_hint():
+    """风控提示只打印一次，避免几百条失败把日志刷成灾难。"""
+    global _BOT_HINT_SHOWN
+    with _BOT_HINT_LOCK:
+        if not _BOT_HINT_SHOWN:
+            _BOT_HINT_SHOWN = True
+            log(BOT_CHECK_HINT)
+
+
+def _short(msg, limit=200):
+    """截断长错误信息 —— yt-dlp 的 bot check 错误带两段 wiki 链接，很长。"""
+    return msg if len(msg) <= limit else msg[:limit] + "…"
+
+
+def run_with_botcheck_retry(cmd, timeout, retries=None):
+    """run() + 风控指数退避重试。重试耗尽抛 BotCheckError；非风控错误原样抛出。"""
+    if retries is None:
+        retries = len(BOT_CHECK_BACKOFF)
+    for attempt in range(retries + 1):
+        try:
+            return run(cmd, timeout=timeout, capture=True)
+        except RuntimeError as e:
+            if not is_bot_check(str(e)):
+                raise
+            if attempt >= retries:
+                _show_bot_check_hint()
+                raise BotCheckError(_short(str(e))) from e
+            wait = BOT_CHECK_BACKOFF[min(attempt, len(BOT_CHECK_BACKOFF) - 1)]
+            log(f"  ⏳ YouTube 风控(bot check)，等 {wait}s 重试 "
+                f"({attempt + 1}/{retries})")
+            time.sleep(wait)
+
+
+class RateGuard:
+    """
+    批量模式的风控节奏器（跨条目）。
+
+    背景（232 集频道实测）：原节奏下每条间隔约 6 秒，连续请求 80+ 条后
+    YouTube 触发 IP 级风控，此后**每个条目都失败**——单条重试无济于事，
+    按原节奏继续撞墙只会把整批拖垮（日志里连续 7 条全挂）。
+
+    策略：
+      - 任一条目被风控 → 全局冷却（30s 起，连续触发翻倍，封顶 10 分钟）
+      - 冷却期内后续条目自动等待，不再硬撞
+      - 有条目成功 → 惩罚值逐步衰减，自动恢复原速
+    """
+
+    def __init__(self):
+        self.penalty = 0
+        self.cooldown_until = 0.0
+        self._lock = threading.Lock()
+
+    def hit(self):
+        with self._lock:
+            self.penalty = min(self.penalty * 2, 600) if self.penalty else 30
+            self.cooldown_until = time.time() + self.penalty
+            log(f"🛑 触发风控，批量冷却 {self.penalty}s 后继续（自动降速）")
+
+    def relax(self):
+        """有条目成功 → 惩罚衰减，逐步恢复原速。"""
+        with self._lock:
+            if self.penalty:
+                self.penalty = max(self.penalty // 4, 0)
+
+    def wait(self):
+        with self._lock:
+            remain = self.cooldown_until - time.time()
+        if remain > 0:
+            log(f"  ⏳ 风控冷却中，等待 {remain:.0f}s")
+            time.sleep(remain)
 
 
 def normalize_proxy(proxy):
@@ -291,12 +409,15 @@ def get_info(url, proxy=None, fmt=None, extra=None):
     （requested_formats / requested_downloads）原样带回 —— 这样
     输出扩展名、容器、编码都跟着真实选中的流走，不会出现
     「文件名叫 .m4a 内容却是 WebM」这种错配。
+
+    撞上 YouTube 风控（bot check）时自动指数退避重试
+    （30s → 60s → 120s），重试耗尽抛 BotCheckError。
     """
     cmd = ytdlp_base(proxy, extra)
     if fmt:
         cmd += ["-f", fmt]
     cmd += ["-J", "--no-playlist", url]
-    out = run(cmd, timeout=300, capture=True)
+    out = run_with_botcheck_retry(cmd, timeout=300)
     return json.loads(out)
 
 
@@ -604,7 +725,7 @@ def list_playlist(url, proxy=None, extra=None):
         "--flat-playlist", "--print", "%(id)s\t%(duration)s\t%(title)s",
         "--no-warnings", url,
     ]
-    out = run(cmd, timeout=600, capture=True)
+    out = run_with_botcheck_retry(cmd, timeout=600)
     items = []
     for line in out.strip().splitlines():
         parts = line.split("\t", 2)   # maxsplit: 标题本身可能含 tab
@@ -709,27 +830,41 @@ def playlist_mode(args):
         f"({len(items)} 个，总时长 {tot_dur//3600} 小时 {tot_dur%60} 分)")
 
     results = {}
+    failed = []        # (vid, title)：结束后统一给出重跑清单
+    guard = RateGuard()
 
     def work(item):
         i, (vid, title, dur) = item
+        guard.wait()   # 上一条撞了风控 → 这里自动等冷却结束
         log(f"──── [{i}/{len(items)}] {title} ({dur//60}分{dur%60}秒) ────")
         try:
             rc = download_one(
                 f"https://www.youtube.com/watch?v={vid}",
                 args, proxy, title_override=title,
             )
-            if rc == 0 and args.download_archive:
+            if rc == RC_OK and args.download_archive:
                 append_archive(args.download_archive, "youtube", vid)
+            if rc not in (RC_OK, RC_SKIP):
+                failed.append((vid, title))
             return (i, rc)
         except NET_ERRORS as e:
             log(f"  失败: {e}")
-            return (i, 1)
+            failed.append((vid, title))
+            return (i, RC_FAIL)
+
+    def settle(i, rc):
+        """根据单条结果调整全局节奏：风控加冷却，成功则衰减恢复。"""
+        results[i] = rc
+        if rc == RC_BLOCKED:
+            guard.hit()
+        elif rc == RC_OK:
+            guard.relax()
 
     jobs = max(1, args.jobs)
     if jobs == 1:
         for i, item in enumerate(items, start=start):
             _, rc = work((i, item))
-            results[i] = rc
+            settle(i, rc)
             if args.sleep_interval and i < len(items):
                 time.sleep(args.sleep_interval)
     else:
@@ -739,12 +874,19 @@ def playlist_mode(args):
                        for i, item in enumerate(items, start=start)]
             for fut in concurrent.futures.as_completed(futures):
                 i, rc = fut.result()
-                results[i] = rc
+                settle(i, rc)
 
-    ok_count = sum(1 for rc in results.values() if rc == 0)
-    skip_count = sum(1 for rc in results.values() if rc == 99)
-    fail_count = sum(1 for rc in results.values() if rc not in (0, 99))
+    ok_count = sum(1 for rc in results.values() if rc == RC_OK)
+    skip_count = sum(1 for rc in results.values() if rc == RC_SKIP)
+    fail_count = sum(1 for rc in results.values() if rc not in (RC_OK, RC_SKIP))
     log(f"批量完成: 成功 {ok_count} / 跳过 {skip_count} / 失败 {fail_count}")
+    if failed:
+        log("失败清单（风控/网络原因，重跑同一命令即可续传，"
+            "--download-archive 会跳过已完成的条目）:")
+        for vid, title in failed[:20]:
+            log(f"  https://www.youtube.com/watch?v={vid}  {title[:40]}")
+        if len(failed) > 20:
+            log(f"  … 共 {len(failed)} 条")
     return 0 if fail_count == 0 else 1
 
 
@@ -777,11 +919,20 @@ def download_media(url, args, proxy, title_override=None):
     # 一次调用同时拿到元信息、选中的格式和直链。
     try:
         info = get_info(url, dl_proxy, fmt=selector, extra=args.ytdlp_arg)
+    except BotCheckError as e:
+        # 风控是 IP 级的：这里返回 RC_BLOCKED 让批量层降速冷却，
+        # 而不是当成普通失败继续按原节奏撞墙。
+        log(f"  ⛔ YouTube 风控(bot check): {e}")
+        if getattr(args, "debug", False):
+            import traceback
+            traceback.print_exc()
+        return RC_BLOCKED
     except NET_ERRORS as e:
-        import traceback
         log(f"  获取信息失败: {e}")
-        traceback.print_exc()
-        return 1
+        if getattr(args, "debug", False):
+            import traceback
+            traceback.print_exc()
+        return RC_FAIL
 
     title = safe_name(title_override or info.get("title", "video"))
     duration = info.get("duration", 0)
@@ -890,7 +1041,11 @@ def download_media(url, args, proxy, title_override=None):
 
 
 def download_one(url, args, proxy, title_override=None):
-    """下载单个视频（统一入口）。返回 0=成功, 99=已存在跳过, 1=失败。"""
+    """下载单个视频（统一入口）。
+
+    返回 RC_OK(0)=成功, RC_SKIP(99)=已存在跳过, RC_BLOCKED(2)=被风控,
+    RC_FAIL(1)=其他失败。
+    """
     # 锁的 key 是**最终输出文件名**，不是标题 ——
     # 两个不同 URL 但指定同一个 --output 时，产物是同一个文件，
     # 必须互斥。按标题锁会漏掉这种情况。
@@ -975,7 +1130,9 @@ def build_parser():
     ap.add_argument("--playlist-start", type=int, default=1, help="批量模式起始序号")
     ap.add_argument("--playlist-end", type=int, default=None, help="批量模式结束序号")
     ap.add_argument("--sleep-interval", type=int, default=0,
-                    help="批量模式每条之间的等待秒数（礼貌抓取）")
+                    help="批量模式每条之间的等待秒数（礼貌抓取）。"
+                         "实测 ≥25s 可显著降低 YouTube 风控概率；"
+                         "即使撞上风控，本工具也会自动冷却降速")
     ap.add_argument("--jobs", type=int, default=1,
                     help="批量模式并发数（>1 时同目标自动加锁互斥）")
     ap.add_argument("--config", default=None, help="配置文件路径")
@@ -1000,6 +1157,15 @@ def build_parser():
     ap.add_argument("--header", action="append", default=[],
                     metavar="'Name: Value'",
                     help="附加 HTTP 请求头，如 'Referer: https://...'（可重复）")
+    ap.add_argument("--cookies", default=None, metavar="FILE",
+                    help="cookies.txt（Netscape 格式，浏览器扩展导出）。"
+                         "被 YouTube 风控(bot check)拦下时用真实身份绕过。"
+                         "只对取信息阶段生效 —— 直链本身已签名，下载无需 cookie")
+    ap.add_argument("--cookies-from-browser", default=None, metavar="BROWSER",
+                    help="直接从浏览器读 cookie（chrome/firefox/edge/brave/…），"
+                         "等价 yt-dlp 的 --cookies-from-browser")
+    ap.add_argument("--debug", action="store_true",
+                    help="出错时打印完整堆栈（排查用；默认只输出单行错误）")
     ap.add_argument("--embed-metadata", action="store_true",
                     help="把标题/UP主等写入视频元数据")
     ap.add_argument("--embed-thumbnail", action="store_true",
@@ -1043,6 +1209,14 @@ def main(argv=None):
     if args.player_client:
         args.ytdlp_arg = (["--extractor-args",
                            f"youtube:player_client={args.player_client}"]
+                          + list(args.ytdlp_arg))
+
+    # --cookies / --cookies-from-browser 同样是取信息阶段的透传。
+    # googlevideo 直链自带签名（含 ip 参数），aria2 下载阶段不需要 cookie。
+    if args.cookies:
+        args.ytdlp_arg = ["--cookies", args.cookies] + list(args.ytdlp_arg)
+    if args.cookies_from_browser:
+        args.ytdlp_arg = (["--cookies-from-browser", args.cookies_from_browser]
                           + list(args.ytdlp_arg))
 
     if args.dir is None:
@@ -1116,7 +1290,8 @@ if __name__ == "__main__":
         log("已中断")
         sys.exit(130)
     except Exception as e:  # noqa: BLE001 - 顶层兜底，任何意外都应报告而非静默
-        import traceback
-        traceback.print_exc()
-        log(f"错误: {e}")
+        if "--debug" in sys.argv[1:] or os.environ.get("YTDLP_FAST_DEBUG"):
+            import traceback
+            traceback.print_exc()
+        log(f"错误: {e}（加 --debug 查看完整堆栈）")
         sys.exit(1)

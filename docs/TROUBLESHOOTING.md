@@ -372,7 +372,55 @@ through to yt-dlp during the metadata stage:
 
 ---
 
-## 12. When everything is blocked
+## 12. YouTube bot check on batches ("Sign in to confirm you're not a bot")
+
+Measured during a real 232-episode whole-channel download at ~2 items/min:
+after roughly 80 metadata requests, YouTube flags the **egress IP** and every
+subsequent item fails with:
+
+```
+ERROR: [youtube] <id>: Sign in to confirm you're not a bot.
+This helps protect our community. Use --cookies-from-browser or --cookies ...
+```
+
+Three properties make this nasty:
+
+- It is **IP-level**, not per-video — the next item fails just as hard.
+- It is **time-limited** — the same IP succeeds again minutes later.
+- The failure mode encourages abuse of yourself: metadata requests are cheap,
+  so a naive loop keeps asking every ~6 s and turns a temporary block into a
+  long one.
+
+### What the tool does about it
+
+1. **Per-item back-off** — a metadata request that hits the bot check retries
+   with 30s → 60s → 120s waits before giving up.
+2. **Batch-wide cooldown** (`RateGuard`) — an item that exhausts its retries
+   marks a global cooldown starting at 30 s, doubling per consecutive hit,
+   capped at 10 min. Queued items sleep through it; every successful item
+   decays the penalty (÷4) so normal pace is restored gradually.
+3. **Failure list at the end** — failed item URLs are printed, and rerunning
+   the same command resumes cleanly because of `--download-archive`.
+4. **One hint, once** — the cookies/sleep-interval/egress advice prints a
+   single time instead of once per failed item.
+
+### What you should do about it
+
+In order of effectiveness (measured on the same 232-episode run):
+
+| Order | Approach | Why |
+|---|---|---|
+| 1 | `--cookies cookies.txt` or `--cookies-from-browser chrome` | Requests carry your real session; the bot check essentially disappears |
+| 2 | `--sleep-interval 25` (or higher) | The slow re-run at 25 s/item downloaded ~90 items with **zero** bot-check hits |
+| 3 | Switch proxy node, rerun | New egress IP resets the counter; the archive skips completed items |
+
+Single-video mode also benefits: `get_info` retries through the same back-off
+schedule, and raises a typed `BotCheckError` so callers can distinguish
+"blocked" from "broken".
+
+---
+
+## 13. When everything is blocked
 
 If DNS poisoning, SNI blocking, and egress pinning all hit at once, the
 egress IP embedded in the URL will not match any local path you can take.

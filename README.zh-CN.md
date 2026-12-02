@@ -53,9 +53,9 @@
 - **按高度上限选流**——由 yt-dlp 现场解析 itag，30fps 与 60fps 素材都能下，不会再报 `Requested format is not available`。
 - **容器跟着实际选中的流走**——Opus 音频落 `.webm`，MP4 视频配 Opus 音频退回 `.mkv`，不会再出现「文件名是 .m4a、内容却是 WebM」。
 - **断点续传**——随时中断，重跑同一条命令即可继续；已下载部分和 aria2 控制文件都会复用。
-- **播放列表 / 整频道批量下载**——支持起止序号切片、限速间隔与并行任务数。
+- **播放列表 / 整频道批量下载**——支持起止序号切片、限速间隔与并行任务数；撞上 YouTube 风控（bot check）自动退避重试 + 批量冷却降速 + 失败清单续传。
 - **每个目标一把排他锁**——两个进程写同一个 `-o` 不再互相踩坏。
-- **常用扩展**——`--header`、`--ytdlp-arg`、`--player-client`、`--config`、`--download-archive`、`--embed-metadata`、`--embed-thumbnail`。
+- **常用扩展**——`--header`、`--ytdlp-arg`、`--player-client`、`--cookies`、`--config`、`--download-archive`、`--embed-metadata`、`--embed-thumbnail`。
 
 ## 快速开始
 
@@ -117,8 +117,12 @@ chmod +x ytdlp-fast.py
 # 记录已下载的条目（与 yt-dlp 归档格式兼容）
 ./ytdlp-fast.py --playlist "https://youtube.com/@channel/videos" --download-archive ./seen.txt
 
-# 整个频道 / 播放列表
-./ytdlp-fast.py --playlist "https://youtube.com/@channel/videos" --quality 720
+# 整个频道 / 播放列表 —— 建议带限速间隔；撞上风控会自动冷却降速
+./ytdlp-fast.py --playlist "https://youtube.com/@channel/videos" --quality 720 \
+    --sleep-interval 25 --download-archive ./seen.txt
+
+# 批量下载被 YouTube 风控(bot check)拦下时，用真实身份绕过
+./ytdlp-fast.py --playlist "https://youtube.com/@channel/videos" --cookies ./cookies.txt
 ```
 
 ### 全部参数
@@ -137,11 +141,14 @@ chmod +x ytdlp-fast.py
 | `--playlist` | 批量下载整个频道/播放列表 | 关 |
 | `--playlist-start` | 批量模式起始序号 | `1` |
 | `--playlist-end` | 批量模式结束序号 | 全部 |
-| `--sleep-interval` | 批量模式下每个条目之间的等待秒数 | `0` |
+| `--sleep-interval` | 批量模式下每个条目之间的等待秒数（建议 ≥25） | `0` |
 | `--jobs` | 批量模式并发数 | `1`（串行） |
 | `--config` | 配置文件路径 | `~/.config/ytdlp-fast/config` |
 | `--download-archive` | 下载归档文件；已下载的条目自动跳过 | 无 |
 | `--player-client` | YouTube 播放客户端（`web`/`tv`/`visionos`/`android_vr`） | yt-dlp 默认 |
+| `--cookies` | cookies.txt（Netscape 格式）；被风控时用真实身份绕过 | 无 |
+| `--cookies-from-browser` | 直接从浏览器读 cookie（`chrome`/`firefox`/`edge`/…） | 无 |
+| `--debug` | 出错时打印完整堆栈（排查用） | 关 |
 | `--ytdlp-arg` | 透传给 yt-dlp 的参数（可重复） | 无 |
 | `--header` | 附加 HTTP 请求头（可重复） | 无 |
 | `--embed-metadata` | 写入标题/UP主信息 | 关 |
@@ -353,6 +360,28 @@ googlevideo 的直链 URL 里嵌了解析时的出口 IP（`ip=…`）。如果"
 | `Requested format is not available` | 写死的 itag 该视频没有 → 改用 `--quality`（高度上限）而不是 `-f` |
 | `Permission denied: '/var/minis'` | Linux 专用默认路径 → 用 `-d` 或设 `YTDLP_FAST_DIR` |
 | 媒体 URL 返回 403 | YouTube 拒绝了默认 `web` 客户端 → 加 `--player-client visionos` |
+| `Sign in to confirm you're not a bot` | YouTube 风控（IP 级）→ 见下方「批量下载撞上风控怎么办」；单条会自动退避重试，批量会自动冷却降速 |
+
+### 批量下载撞上风控（bot check）怎么办
+
+实测整频道批量（232 集）下载到 80+ 条时，YouTube 会对**整个出口 IP** 触发人机验证，
+此后每条都失败——这是 IP 级风控，单条重试无济于事，按原节奏继续撞墙只会把整批拖垮。
+
+本工具的处理（v0.3 起自动执行，无需干预）：
+
+1. **单条退避**：元信息请求撞上风控自动等 30s → 60s → 120s 重试；
+2. **批量冷却**：重试仍失败的条目记为「风控失败」，全局冷却 30s 起（连续触发翻倍，封顶 10 分钟），
+   后续条目自动等待冷却结束再继续；有条目成功则逐步恢复原速；
+3. **失败清单**：批量结束时列出所有失败条目的 URL，**重跑同一命令即可续传**
+   （`--download-archive` 会跳过已完成的条目）。
+
+手动缓解（按优先级）：
+
+| 办法 | 命令 |
+|---|---|
+| 用真实身份（最有效） | `--cookies cookies.txt`（浏览器扩展导出 Netscape 格式）或 `--cookies-from-browser chrome` |
+| 降低节奏 | `--sleep-interval 25`（实测 ≥25s 基本不再触发） |
+| 换出口 IP | 代理换节点后重跑同一命令，已完成的自动跳过 |
 
 想深入了解每个绕行方案背后的*原理*（DNS 污染、SNI 阻断、出口绑定、静默截断、PRoot 端口探测挂死），见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
 

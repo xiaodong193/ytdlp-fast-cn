@@ -10,6 +10,7 @@ a proxy or network access.
 import importlib.util
 import os
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -113,10 +114,21 @@ class TestDefaultOutputDir(unittest.TestCase):
             self.assertEqual(yf.default_output_dir(), "/tmp/xyz")
 
     def test_falls_back_to_writable_path(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
+        # 优先级：环境变量 → /var/minis（nanoMuse/PRoot 等沙箱）→ ~/Downloads。
+        # 断言只验证「返回存在的目录或家目录」，不能假设 /var/minis 不存在 ——
+        # 本工具的实测环境之一就是 Android PRoot，那里 /var/minis 是真实路径。
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(yf.os.path, "isdir", return_value=False):
             path = yf.default_output_dir()
             self.assertTrue(path)
-            self.assertNotIn("/var/minis", path)
+            self.assertTrue(path.startswith(os.path.expanduser("~")))
+
+    def test_var_minis_sandbox_when_present(self):
+        # 沙箱（PRoot/nanoMuse）场景：/var/minis 存在时应优先于 ~/Downloads
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(yf.os.path, "isdir",
+                               side_effect=lambda p: p == "/var/minis"):
+            self.assertEqual(yf.default_output_dir(), "/var/minis/attachments")
 
 
 class TestListeningPorts(unittest.TestCase):
@@ -664,6 +676,134 @@ class TestListPlaylist(unittest.TestCase):
     def test_empty_output(self):
         with mock.patch.object(yf, "run", return_value=""):
             self.assertEqual(yf.list_playlist("http://x"), [])
+
+
+class TestBotCheckDetection(unittest.TestCase):
+    def test_matches_straight_apostrophe(self):
+        self.assertTrue(yf.is_bot_check(
+            "ERROR: [youtube] abc: Sign in to confirm you're not a bot"))
+
+    def test_matches_curly_apostrophe(self):
+        # yt-dlp 实际输出的是弯引号（U+2019）
+        self.assertTrue(yf.is_bot_check(
+            "命令失败 (1): ERROR: [youtube] abc: "
+            "Sign in to confirm you\u2019re not a bot"))
+
+    def test_matches_generic_sign_in(self):
+        self.assertTrue(yf.is_bot_check("Sign in to confirm"))
+
+    def test_rejects_other_errors(self):
+        self.assertFalse(yf.is_bot_check("ERROR: Requested format is not available"))
+        self.assertFalse(yf.is_bot_check(""))
+        self.assertFalse(yf.is_bot_check(None))
+
+
+class TestRunWithBotcheckRetry(unittest.TestCase):
+    BOT_MSG = ("命令失败 (1): ERROR: [youtube] abc: "
+               "Sign in to confirm you\u2019re not a bot")
+
+    def test_non_bot_error_passes_through(self):
+        err = RuntimeError("ERROR: Requested format is not available")
+        with mock.patch.object(yf, "run", side_effect=err), \
+             mock.patch.object(yf.time, "sleep") as sleeper:
+            with self.assertRaises(RuntimeError) as cm:
+                yf.run_with_botcheck_retry(["cmd"], 60)
+            self.assertNotIsInstance(cm.exception, yf.BotCheckError)
+            sleeper.assert_not_called()
+
+    def test_bot_check_exhausted_raises_bot_check_error(self):
+        with mock.patch.object(yf, "run",
+                               side_effect=RuntimeError(self.BOT_MSG)), \
+             mock.patch.object(yf.time, "sleep") as sleeper:
+            with self.assertRaises(yf.BotCheckError):
+                yf.run_with_botcheck_retry(["cmd"], 60)
+            # 30 + 60 + 120 = 3 次退避
+            self.assertEqual(sleeper.call_count, len(yf.BOT_CHECK_BACKOFF))
+
+    def test_bot_check_recovers_within_retries(self):
+        effects = [RuntimeError(self.BOT_MSG), RuntimeError(self.BOT_MSG), "ok"]
+        with mock.patch.object(yf, "run", side_effect=effects), \
+             mock.patch.object(yf.time, "sleep") as sleeper:
+            out = yf.run_with_botcheck_retry(["cmd"], 60)
+            self.assertEqual(out, "ok")
+            self.assertEqual(sleeper.call_count, 2)
+            # 指数退避：第一次 30s，第二次 60s
+            sleeper.assert_any_call(30)
+            sleeper.assert_any_call(60)
+
+    def test_error_message_truncated(self):
+        with mock.patch.object(yf, "run",
+                               side_effect=RuntimeError(self.BOT_MSG * 10)), \
+             mock.patch.object(yf.time, "sleep"):
+            with self.assertRaises(yf.BotCheckError) as cm:
+                yf.run_with_botcheck_retry(["cmd"], 60, retries=0)
+            self.assertLess(len(str(cm.exception)), 220)
+
+
+class TestRateGuard(unittest.TestCase):
+    def test_hit_sets_cooldown_and_escalates(self):
+        g = yf.RateGuard()
+        g.hit()
+        self.assertEqual(g.penalty, 30)
+        self.assertGreater(g.cooldown_until, yf.time.time())
+        g.hit()
+        self.assertEqual(g.penalty, 60)
+        g.hit()
+        self.assertEqual(g.penalty, 120)
+
+    def test_penalty_capped_at_600(self):
+        g = yf.RateGuard()
+        for _ in range(10):
+            g.hit()
+        self.assertEqual(g.penalty, 600)
+
+    def test_relax_decays_penalty(self):
+        g = yf.RateGuard()
+        for _ in range(3):
+            g.hit()          # 30 → 60 → 120
+        g.relax()
+        self.assertEqual(g.penalty, 30)   # 120 // 4
+        g.relax()
+        self.assertEqual(g.penalty, 7)    # 30 // 4
+        g.relax()
+        self.assertEqual(g.penalty, 1)
+        g.relax()
+        self.assertEqual(g.penalty, 0)
+
+    def test_wait_sleeps_only_during_cooldown(self):
+        g = yf.RateGuard()
+        with mock.patch.object(yf.time, "sleep") as sleeper:
+            g.wait()
+            sleeper.assert_not_called()          # 无冷却 → 不等待
+            g.cooldown_until = yf.time.time() + 42
+            g.wait()
+            sleeper.assert_called_once()
+            waited = sleeper.call_args[0][0]
+            self.assertGreater(waited, 30)
+            self.assertLessEqual(waited, 42)
+
+    def test_concurrent_hits_are_thread_safe(self):
+        g = yf.RateGuard()
+        threads = [threading.Thread(target=g.hit) for _ in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        # 5 次连续 hit：30→60→120→240→480，无丢失
+        self.assertEqual(g.penalty, 480)
+
+
+class TestReturnCodes(unittest.TestCase):
+    def test_codes_are_stable(self):
+        # 返回码是对外契约：0 成功 / 1 失败 / 2 风控 / 99 跳过
+        self.assertEqual(yf.RC_OK, 0)
+        self.assertEqual(yf.RC_FAIL, 1)
+        self.assertEqual(yf.RC_BLOCKED, 2)
+        self.assertEqual(yf.RC_SKIP, 99)
+
+    def test_bot_check_error_is_net_error(self):
+        # BotCheckError 必须被现有 except NET_ERRORS 捕获
+        self.assertTrue(issubclass(yf.BotCheckError, yf.NET_ERRORS))
 
 
 if __name__ == "__main__":

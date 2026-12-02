@@ -1,6 +1,6 @@
 [project]
 name = "ytdlp-fast-cn"
-version = "0.2.0"
+version = "0.3.0"
 description = "Fast, resilient video downloader for censored networks"
 readme = "README.md"
 # yt-dlp 2026.11.23 要求 Python >= 3.11；

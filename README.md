@@ -66,9 +66,9 @@ Problem 4 is the nastiest: `ffmpeg` and `aria2` both exit with **code 0** on a p
 - **Height-capped quality selection** — the itag is resolved for you, so both 30 fps and 60 fps footage download instead of failing with `Requested format is not available`.
 - **Container follows the actually selected streams** — Opus audio lands in `.webm`, MP4 video paired with Opus audio falls back to `.mkv`. You never get a `.m4a` file that actually holds WebM.
 - **Resumable** — interrupt at any point and rerun the same command; partial files and aria2 control files are reused.
-- **Playlists & whole channels** with start/end slicing, a polite sleep interval, and parallel jobs.
+- **Playlists & whole channels** with start/end slicing, a polite sleep interval, and parallel jobs — a YouTube bot check triggers automatic per-item back-off, a batch-wide cooldown, and a resumable failure list.
 - **Exclusive lock per output target** — two processes racing on the same `-o` no longer corrupt each other.
-- **The knobs yt-dlp users expect** — `--header`, `--ytdlp-arg`, `--player-client`, `--config`, `--download-archive`, `--embed-metadata`, `--embed-thumbnail`.
+- **The knobs yt-dlp users expect** — `--header`, `--ytdlp-arg`, `--player-client`, `--cookies`, `--config`, `--download-archive`, `--embed-metadata`, `--embed-thumbnail`.
 
 ## Getting started
 
@@ -130,8 +130,13 @@ chmod +x ytdlp-fast.py
 # Track downloaded videos in an archive (yt-dlp compatible format)
 ./ytdlp-fast.py --playlist "https://youtube.com/@channel/videos" --download-archive ./seen.txt
 
-# Entire channel / playlist
-./ytdlp-fast.py --playlist "https://youtube.com/@channel/videos" --quality 720
+# Entire channel / playlist — a sleep interval is recommended; bot-check hits
+# trigger automatic cooldown back-off
+./ytdlp-fast.py --playlist "https://youtube.com/@channel/videos" --quality 720 \
+    --sleep-interval 25 --download-archive ./seen.txt
+
+# When YouTube bot-checks your batch, fall back to your real identity
+./ytdlp-fast.py --playlist "https://youtube.com/@channel/videos" --cookies ./cookies.txt
 ```
 
 ### Options
@@ -150,11 +155,14 @@ chmod +x ytdlp-fast.py
 | `--playlist` | Download a whole channel or playlist | off |
 | `--playlist-start` | First item index | `1` |
 | `--playlist-end` | Last item index | all |
-| `--sleep-interval` | Seconds to wait between items (playlist mode) | `0` |
+| `--sleep-interval` | Seconds to wait between items (playlist mode); ≥25 recommended | `0` |
 | `--jobs` | Parallel downloads in playlist mode | `1` (serial) |
 | `--config` | Config file path | `~/.config/ytdlp-fast/config` |
 | `--download-archive` | Archive file; already-downloaded entries are skipped | none |
 | `--player-client` | YouTube player client (`web`/`tv`/`visionos`/`android_vr`) | yt-dlp default |
+| `--cookies` | cookies.txt in Netscape format; bypass the bot check with your real identity | none |
+| `--cookies-from-browser` | Read cookies straight from a browser (`chrome`/`firefox`/`edge`/…) | none |
+| `--debug` | Print full tracebacks on errors (for debugging) | off |
 | `--ytdlp-arg` | Pass an extra argument to yt-dlp (repeatable) | none |
 | `--header` | Extra HTTP header `"Name: value"` (repeatable) | none |
 | `--embed-metadata` | Write title/uploader into the file | off |
@@ -325,6 +333,34 @@ Googlevideo URLs embed the resolving egress IP (`ip=…`). Resolving via direct 
 | `Requested format is not available` | A format ID that this video does not have | Use `--quality` (height-capped) instead of a hardcoded `-f` |
 | `Permission denied: '/var/minis'` | Linux-only default output path | Pass `-d`, or set `YTDLP_FAST_DIR` |
 | HTTP 403 on the media URL | YouTube rejected the default `web` client | Add `--player-client visionos` |
+| `Sign in to confirm you're not a bot` | YouTube IP-level bot check | Single items retry with back-off automatically; batches cool down automatically. For manual mitigation see below |
+
+### When a batch hits the YouTube bot check
+
+Measured on a 232-episode whole-channel download: after ~80 rapid metadata
+requests, YouTube starts bot-checking the **entire egress IP** — every
+subsequent item fails. Retrying a single item does not help, and hammering
+on at the same pace only makes it worse.
+
+What the tool does automatically (v0.3+):
+
+1. **Per-item back-off**: a metadata request that hits the bot check retries
+   after 30s → 60s → 120s;
+2. **Batch cooldown**: an item that still fails marks a global cooldown
+   (30s first, doubling per consecutive hit, capped at 10 minutes). Queued
+   items wait it out instead of hammering; successful items decay the
+   penalty so the original pace is restored gradually;
+3. **Failure list**: at the end the batch prints the URLs of every failed
+   item — **rerun the same command to resume** (`--download-archive` skips
+   completed items).
+
+Manual mitigation, in order of effectiveness:
+
+| Approach | Command |
+|---|---|
+| Use your real identity | `--cookies cookies.txt` (Netscape format from a browser extension) or `--cookies-from-browser chrome` |
+| Slow down | `--sleep-interval 25` (measured: ≥25s essentially stops the bot check) |
+| Change egress IP | Switch proxy node, rerun the same command — completed items are skipped |
 
 For the full story on *why* each workaround exists (DNS poisoning, SNI blocking, egress pinning, silent truncation, PRoot port-probe hangs), see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
